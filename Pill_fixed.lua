@@ -1026,111 +1026,101 @@ BowAutoEquipBtn.MouseButton1Click:Connect(function()
         end
 end)
 end
+
 -- ================================================================
--- // WEAPON TWEAKS (Fight tab)
+-- // WEAPON MOD (Fight tab)
 -- ================================================================
 do
-        local tweakCard = card(FightPage, 2, "Weapon Tweaks")
-        caption(tweakCard, 1, "Client-side tweaks. The server may still enforce its own timing.")
-        local BowFastBtn = actionButton(tweakCard, 2, "Fast Bow Charge: OFF")
-        local BowMultDown, BowMultUp, BowMultLabel = stepper(tweakCard, 3, "Bow charge time: 50% of normal", 0.1, 1.0)
-        local StartupBtn = actionButton(tweakCard, 4, "Fast Staff/Gun Startup: OFF")
-        local StartDown, StartUp, StartLabel = stepper(tweakCard, 5, "Startup time: 30% of normal", 0.1, 1.0)
-        local TweakStatus = statusLabel(tweakCard, 6, "Idle")
+        local modCard = card(FightPage, 2, "Weapon Mod")
+        caption(modCard, 1, "Bows: shortens startup, cooldown and endlag. Client-side, the server may still enforce its own timing.")
+        local ModBtn = actionButton(modCard, 2, "Bow Mod: OFF")
+        local ModDown, ModUp, ModLabel = stepper(modCard, 3, "Bow time: 50% of normal", 0.01, 1.0)
+        local ModStatus = statusLabel(modCard, 4, "Idle")
 
-        local tweaks = {
-                bow = { on = false, mult = 0.5, types = { Bow = true }, default = 0.2, originals = setmetatable({}, { __mode = "k" }) },
-                startup = { on = false, mult = 0.3, types = { Staff = true, Gun = true }, default = 0, originals = setmetatable({}, { __mode = "k" }) },
-        }
+        local mod = { on = false, mult = 0.5 }
+        local ATTRS = { "Startup", "Cooldown", "Endlag" }
+        local originals = setmetatable({}, { __mode = "k" }) -- tool -> { attrName = originalValue }
 
         local function applyTool(tool)
-                if not tool:IsA("Tool") then return 0 end
-                local t = tool:GetAttribute("Type")
-                local n = 0
-                for _, tw in pairs(tweaks) do
-                        if tw.on and tw.types[t] then
-                                local orig = tw.originals[tool]
-                                if orig == nil then
-                                        orig = tool:GetAttribute("Startup") or tw.default
-                                        tw.originals[tool] = orig
-                                end
-                                local target = orig * tw.mult
-                                if tool:GetAttribute("Startup") ~= target then
-                                        tool:SetAttribute("Startup", target)
-                                end
-                                n = n + 1
+                if not tool:IsA("Tool") or tool:GetAttribute("Type") ~= "Bow" then return 0 end
+                local o = originals[tool]
+                if not o then
+                        o = {}
+                        for _, a in ipairs(ATTRS) do
+                                local v = tool:GetAttribute(a)
+                                if v == nil and a == "Startup" then v = 0.2 end -- game default
+                                if v ~= nil then o[a] = v end
+                        end
+                        originals[tool] = o
+                end
+                for a, orig in pairs(o) do
+                        local target = orig * mod.mult
+                        if tool:GetAttribute(a) ~= target then
+                                tool:SetAttribute(a, target)
                         end
                 end
-                return n
+                return 1
         end
 
         local function sweep()
                 local total = 0
                 local backpack = LocalPlayer:FindFirstChild("Backpack")
                 if backpack then
-                        for _, tool in ipairs(backpack:GetChildren()) do total = total + applyTool(tool) end
+                        for _, t in ipairs(backpack:GetChildren()) do total = total + applyTool(t) end
                 end
                 if LocalPlayer.Character then
-                        for _, tool in ipairs(LocalPlayer.Character:GetChildren()) do total = total + applyTool(tool) end
+                        for _, t in ipairs(LocalPlayer.Character:GetChildren()) do total = total + applyTool(t) end
                 end
                 return total
         end
 
-        local function restore(tw)
-                for tool, orig in pairs(tw.originals) do
-                        if tool.Parent then pcall(function() tool:SetAttribute("Startup", orig) end) end
-                        tw.originals[tool] = nil
+        local function restore()
+                for tool, o in pairs(originals) do
+                        if tool.Parent then
+                                for a, orig in pairs(o) do
+                                        pcall(function() tool:SetAttribute(a, orig) end)
+                                end
+                        end
+                        originals[tool] = nil
                 end
         end
 
-        local function setBtn(btn, text, on)
-                btn.Text = text
-                btn.BackgroundColor3 = on and Theme.Accent or Theme.Elevated
-                btn.TextColor3 = on and Theme.AccentText or Theme.Text
+        local function refreshLabel()
+                local pct = mod.mult * 100
+                ModLabel.Text = "Bow time: " .. (pct < 10 and string.format("%.0f", pct) or string.format("%.0f", pct)) .. "% of normal"
         end
 
-        BowFastBtn.MouseButton1Click:Connect(function()
-                local tw = tweaks.bow
-                tw.on = not tw.on
-                if not tw.on then restore(tw) end
-                setBtn(BowFastBtn, "Fast Bow Charge: " .. (tw.on and "ON" or "OFF"), tw.on)
+        ModBtn.MouseButton1Click:Connect(function()
+                mod.on = not mod.on
+                if not mod.on then restore() end
+                ModBtn.Text = "Bow Mod: " .. (mod.on and "ON" or "OFF")
+                ModBtn.BackgroundColor3 = mod.on and Theme.Accent or Theme.Elevated
+                ModBtn.TextColor3 = mod.on and Theme.AccentText or Theme.Text
         end)
 
-        StartupBtn.MouseButton1Click:Connect(function()
-                local tw = tweaks.startup
-                tw.on = not tw.on
-                if not tw.on then restore(tw) end
-                setBtn(StartupBtn, "Fast Staff/Gun Startup: " .. (tw.on and "ON" or "OFF"), tw.on)
+        -- steps of 10% above 10%, steps of 1% at or below 10% (min 1%)
+        ModDown.MouseButton1Click:Connect(function()
+                local step = (mod.mult > 0.101) and 0.1 or 0.01
+                mod.mult = math.max(0.01, math.floor((mod.mult - step) * 100 + 0.5) / 100)
+                refreshLabel()
         end)
+        ModUp.MouseButton1Click:Connect(function()
+                local step = (mod.mult < 0.099) and 0.01 or 0.1
+                mod.mult = math.min(1.0, math.floor((mod.mult + step) * 100 + 0.5) / 100)
+                refreshLabel()
+        end)
+        refreshLabel()
 
-        local function hookStepper(down, up, label, tw, text)
-                local function refresh()
-                        label.Text = text .. ": " .. math.floor(tw.mult * 100 + 0.5) .. "% of normal"
-                end
-                down.MouseButton1Click:Connect(function()
-                        tw.mult = math.max(0.1, math.floor((tw.mult - 0.1) * 10 + 0.5) / 10)
-                        refresh()
-                end)
-                up.MouseButton1Click:Connect(function()
-                        tw.mult = math.min(1.0, math.floor((tw.mult + 0.1) * 10 + 0.5) / 10)
-                        refresh()
-                end)
-                refresh()
-        end
-        hookStepper(BowMultDown, BowMultUp, BowMultLabel, tweaks.bow, "Bow charge time")
-        hookStepper(StartDown, StartUp, StartLabel, tweaks.startup, "Startup time")
-
-        -- keep applying to new / re-equipped weapons
         task.spawn(function()
                 while true do
                         task.wait(0.5)
-                        if tweaks.bow.on or tweaks.startup.on then
+                        if mod.on then
                                 local n = sweep()
-                                TweakStatus.Text = "Active - " .. n .. " weapons tweaked"
-                                TweakStatus.TextColor3 = Color3.fromRGB(100, 255, 150)
+                                ModStatus.Text = "Active - " .. n .. " bows modded"
+                                ModStatus.TextColor3 = Color3.fromRGB(100, 255, 150)
                         else
-                                TweakStatus.Text = "Idle"
-                                TweakStatus.TextColor3 = Color3.fromRGB(140, 150, 180)
+                                ModStatus.Text = "Idle"
+                                ModStatus.TextColor3 = Color3.fromRGB(140, 150, 180)
                         end
                 end
         end)
