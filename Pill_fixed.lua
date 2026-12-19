@@ -949,6 +949,146 @@ local deleteCard = card(AutoEventPage, 2, "Delete Enemies")
 UI.DeleteBtn = actionButton(deleteCard, 1, "Start Delete Enemies", "primary")
 UI.DeleteStatus = statusLabel(deleteCard, 2, "Idle")
 end
+-- ================================================================
+-- // CATACOMB LEVER (AutoEvent tab)
+-- ================================================================
+do
+        local leverCard = card(AutoEventPage, 3, "Catacomb Lever")
+        caption(leverCard, 1, "Finds the catacomb tomb that has Sparkles (the lever tomb). Teleport to it and/or highlight it in red.")
+        local TpBtn = actionButton(leverCard, 2, "TP to Lever Tomb: OFF")
+        local EspBtn = actionButton(leverCard, 3, "ESP Lever Tomb: OFF")
+        local LeverStatus = statusLabel(leverCard, 4, "Idle")
+
+        local tpOn, espOn = false, false
+        local lastTpTomb = nil
+        local espTomb = nil
+        local espHighlight, espBillboard = nil, nil
+
+        local function setBtn(btn, text, on)
+                btn.Text = text
+                btn.BackgroundColor3 = on and Theme.Accent or Theme.Elevated
+                btn.TextColor3 = on and Theme.AccentText or Theme.Text
+        end
+
+        -- searches every group in Catacombs for a tomb that has a Sparkles child
+        local function findTomb()
+                local map = workspace:FindFirstChild("Map")
+                local cat = map and map:FindFirstChild("Catacombs")
+                if not cat then return nil end
+                for _, group in ipairs(cat:GetChildren()) do
+                        for _, tomb in ipairs(group:GetChildren()) do
+                                local sp = tomb:FindFirstChild("Sparkles")
+                                if sp and (not sp:IsA("ParticleEmitter") or sp.Enabled) then
+                                        return tomb
+                                end
+                        end
+                end
+                return nil
+        end
+
+        local function getPart(tomb)
+                if tomb:IsA("BasePart") then return tomb end
+                if tomb:IsA("Model") and tomb.PrimaryPart then return tomb.PrimaryPart end
+                return tomb:FindFirstChildWhichIsA("BasePart", true)
+        end
+
+        local function parentGui()
+                return LocalPlayer:FindFirstChildOfClass("PlayerGui") or workspace
+        end
+
+        local function clearEsp()
+                if espHighlight then espHighlight:Destroy() espHighlight = nil end
+                if espBillboard then espBillboard:Destroy() espBillboard = nil end
+                espTomb = nil
+        end
+
+        local function buildEsp(tomb)
+                clearEsp()
+                espTomb = tomb
+                local red = Color3.fromRGB(255, 0, 0)
+
+                local hl = Instance.new("Highlight")
+                hl.Name = "LeverTombESP"
+                hl.Adornee = tomb
+                hl.FillColor = red
+                hl.OutlineColor = red
+                hl.FillTransparency = 0.4
+                hl.OutlineTransparency = 0
+                hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                hl.Parent = parentGui()
+                espHighlight = hl
+
+                local part = getPart(tomb)
+                if part then
+                        local bb = Instance.new("BillboardGui")
+                        bb.Name = "LeverTombLabel"
+                        bb.Adornee = part
+                        bb.AlwaysOnTop = true
+                        bb.Size = UDim2.fromOffset(140, 28)
+                        bb.StudsOffset = Vector3.new(0, 6, 0)
+                        bb.Parent = parentGui()
+                        local tl = Instance.new("TextLabel")
+                        tl.Size = UDim2.fromScale(1, 1)
+                        tl.BackgroundTransparency = 1
+                        tl.Text = "LEVER TOMB"
+                        tl.Font = Enum.Font.GothamBold
+                        tl.TextSize = 16
+                        tl.TextColor3 = red
+                        tl.TextStrokeTransparency = 0.3
+                        tl.Parent = bb
+                        espBillboard = bb
+                end
+        end
+
+        local function teleportTo(tomb)
+                local part = getPart(tomb)
+                local char = LocalPlayer.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if not (part and hrp) then return false end
+                hrp.CFrame = CFrame.new(part.Position + Vector3.new(0, 5, 0))
+                return true
+        end
+
+        TpBtn.MouseButton1Click:Connect(function()
+                tpOn = not tpOn
+                lastTpTomb = nil -- teleport again right away when turned on
+                setBtn(TpBtn, "TP to Lever Tomb: " .. (tpOn and "ON" or "OFF"), tpOn)
+        end)
+
+        EspBtn.MouseButton1Click:Connect(function()
+                espOn = not espOn
+                if not espOn then clearEsp() end
+                setBtn(EspBtn, "ESP Lever Tomb: " .. (espOn and "ON" or "OFF"), espOn)
+        end)
+
+        task.spawn(function()
+                while true do
+                        task.wait(1)
+                        if tpOn or espOn then
+                                local tomb = findTomb()
+                                if tomb then
+                                        if espOn and (tomb ~= espTomb or not espHighlight) then
+                                                buildEsp(tomb)
+                                        end
+                                        if tpOn and tomb ~= lastTpTomb then
+                                                if teleportTo(tomb) then lastTpTomb = tomb end
+                                        end
+                                        LeverStatus.Text = "Lever tomb found: " .. tomb.Name
+                                        LeverStatus.TextColor3 = Color3.fromRGB(100, 255, 150)
+                                else
+                                        if espOn then clearEsp() end
+                                        LeverStatus.Text = "No tomb with Sparkles found (may not be loaded yet)"
+                                        LeverStatus.TextColor3 = Color3.fromRGB(255, 180, 80)
+                                end
+                        else
+                                LeverStatus.Text = "Idle"
+                                LeverStatus.TextColor3 = Color3.fromRGB(140, 150, 180)
+                        end
+                end
+        end)
+end
+
+
 
 -- ================================================================
 -- // AUTO > RIFTS
