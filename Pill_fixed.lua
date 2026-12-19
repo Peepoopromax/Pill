@@ -1450,6 +1450,193 @@ do
                 setStatus(string.format("Flying - height %.0f", pp.Position.Y), GREEN)
         end))
 end
+
+-- ================================================================
+-- // BOAT MOD (Fight tab)
+-- ================================================================
+do
+        local boatCard = card(FightPage, 4, "Boat Mod")
+        caption(boatCard, 1, "Fly: move with WASD / joystick, look up to climb, look down to dive. The boat faces where the camera looks. Works on any boat you sit in.")
+        local BoatFlyBtn = actionButton(boatCard, 2, "Boat Fly: OFF")
+        local BoatSpeedDown, BoatSpeedUp, BoatSpeedLabel = stepper(boatCard, 3, "Fly speed: 100", 20, 400)
+        local BoatNoclipBtn = actionButton(boatCard, 4, "Boat + Player Noclip: OFF")
+        local BoatStatus = statusLabel(boatCard, 5, "Idle")
+
+        -- the boat's own script moves it along local -X, so its "front" is -X.
+        -- if the boat ever faces sideways while flying, change this to 0, math.rad(90) or math.rad(180)
+        local BOAT_YAW_OFFSET = -math.rad(90)
+
+        local flyOn, noclipOn = false, false
+        local flySpeed = 100
+        local lastFlat = Vector3.new(0, 0, -1)
+        local takenScript = nil
+        local bv, bg = nil, nil
+        local noclipOriginals = setmetatable({}, { __mode = "k" })
+        local controls = nil
+        pcall(function()
+                controls = require(LocalPlayer.PlayerScripts:WaitForChild("PlayerModule", 3)):GetControls()
+        end)
+
+        local GREEN, ORANGE, DIM = Color3.fromRGB(100, 255, 150), Color3.fromRGB(255, 180, 80), Color3.fromRGB(140, 150, 180)
+        local function setStatus(text, color)
+                BoatStatus.Text = text
+                BoatStatus.TextColor3 = color
+        end
+        local function setBtn(btn, text, on)
+                btn.Text = text
+                btn.BackgroundColor3 = on and Theme.Accent or Theme.Elevated
+                btn.TextColor3 = on and Theme.AccentText or Theme.Text
+        end
+
+        -- finds the boat you are sitting in (any model under workspace.Boats)
+        local function getBoatState()
+                local boats = workspace:FindFirstChild("Boats")
+                local char = LocalPlayer.Character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                local seat = hum and hum.SeatPart
+                if not (boats and seat and seat:IsDescendantOf(boats)) then return nil end
+                local boat = seat
+                while boat.Parent and boat.Parent ~= boats do boat = boat.Parent end
+                if boat.Parent ~= boats then return nil end
+                local main = boat:FindFirstChild("Main")
+                if not (main and main:IsA("BasePart")) then
+                        main = boat:IsA("Model") and boat.PrimaryPart or seat
+                end
+                return boat, main
+        end
+
+        -- pause the boat's own driving script while flying
+        local function takeOver(boat)
+                if takenScript and takenScript.Parent then return end
+                local s = boat:FindFirstChild("PickedTheCar", true)
+                if s then
+                        takenScript = s
+                        pcall(function() s.Enabled = false end)
+                        pcall(function() s.Disabled = true end)
+                end
+        end
+
+        local function destroyMovers()
+                if bv then bv:Destroy() bv = nil end
+                if bg then bg:Destroy() bg = nil end
+        end
+
+        local function release()
+                destroyMovers()
+                if takenScript then
+                        local s = takenScript
+                        takenScript = nil
+                        if s.Parent then
+                                pcall(function() s.Enabled = true end)
+                                pcall(function() s.Disabled = false end)
+                        end
+                end
+        end
+
+        local function ensureMovers(main)
+                if not (bv and bv.Parent == main) then
+                        if bv then bv:Destroy() end
+                        bv = Instance.new("BodyVelocity")
+                        bv.Name = "SandyBoatBV"
+                        bv.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
+                        bv.P = 1e5
+                        bv.Velocity = Vector3.zero
+                        bv.Parent = main
+                end
+                if not (bg and bg.Parent == main) then
+                        if bg then bg:Destroy() end
+                        bg = Instance.new("BodyGyro")
+                        bg.Name = "SandyBoatBG"
+                        bg.MaxTorque = Vector3.new(math.huge, math.huge, math.huge)
+                        bg.P = 2e4
+                        bg.D = 1e3
+                        bg.CFrame = main.CFrame
+                        bg.Parent = main
+                end
+        end
+
+        local function getMove()
+                if controls then
+                        local ok, v = pcall(function() return controls:GetMoveVector() end)
+                        if ok and v then return v end
+                end
+                local k = function(c) return UserInputService:IsKeyDown(c) and 1 or 0 end
+                return Vector3.new(k(Enum.KeyCode.D) - k(Enum.KeyCode.A), 0, k(Enum.KeyCode.S) - k(Enum.KeyCode.W))
+        end
+
+        local function restoreCollision()
+                for part, orig in pairs(noclipOriginals) do
+                        if part.Parent then pcall(function() part.CanCollide = orig end) end
+                        noclipOriginals[part] = nil
+                end
+        end
+
+        BoatFlyBtn.MouseButton1Click:Connect(function()
+                flyOn = not flyOn
+                if not flyOn then release() setStatus("Stopped", DIM) end
+                setBtn(BoatFlyBtn, "Boat Fly: " .. (flyOn and "ON" or "OFF"), flyOn)
+        end)
+        BoatNoclipBtn.MouseButton1Click:Connect(function()
+                noclipOn = not noclipOn
+                if not noclipOn then restoreCollision() end
+                setBtn(BoatNoclipBtn, "Boat + Player Noclip: " .. (noclipOn and "ON" or "OFF"), noclipOn)
+        end)
+        BoatSpeedDown.MouseButton1Click:Connect(function()
+                flySpeed = math.max(20, flySpeed - 10)
+                BoatSpeedLabel.Text = "Fly speed: " .. flySpeed
+        end)
+        BoatSpeedUp.MouseButton1Click:Connect(function()
+                flySpeed = math.min(400, flySpeed + 10)
+                BoatSpeedLabel.Text = "Fly speed: " .. flySpeed
+        end)
+
+        -- noclip (boat + player, only while sitting in a boat)
+        track(RunService.Stepped:Connect(function()
+                if not noclipOn then return end
+                local boat = getBoatState()
+                if not boat then restoreCollision() return end
+                local function ghost(root)
+                        for _, p in ipairs(root:GetDescendants()) do
+                                if p:IsA("BasePart") and p.CanCollide then
+                                        if noclipOriginals[p] == nil then noclipOriginals[p] = true end
+                                        p.CanCollide = false
+                                end
+                        end
+                end
+                ghost(boat)
+                if LocalPlayer.Character then ghost(LocalPlayer.Character) end
+        end))
+
+        -- fly
+        track(RunService.Heartbeat:Connect(function()
+                if not flyOn then return end
+                local boat, main = getBoatState()
+                if not (boat and main) then
+                        release()
+                        setStatus("Sit in your boat first", ORANGE)
+                        return
+                end
+                takeOver(boat)
+                ensureMovers(main)
+
+                local cam = workspace.CurrentCamera
+                local mv = getMove()
+                local dir = cam.CFrame.RightVector * mv.X + cam.CFrame.LookVector * (-mv.Z)
+                if UserInputService:IsKeyDown(Enum.KeyCode.Space) then dir = dir + Vector3.new(0, 0.7, 0) end
+                if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then dir = dir - Vector3.new(0, 0.7, 0) end
+
+                -- no input = zero velocity = perfectly still
+                bv.Velocity = (dir.Magnitude > 0.05) and (dir.Unit * flySpeed) or Vector3.zero
+
+                -- face where the camera looks
+                local look = cam.CFrame.LookVector
+                local flat = Vector3.new(look.X, 0, look.Z)
+                if flat.Magnitude > 0.01 then lastFlat = flat.Unit end
+                bg.CFrame = CFrame.lookAt(main.Position, main.Position + lastFlat) * CFrame.Angles(0, BOAT_YAW_OFFSET, 0)
+
+                setStatus(string.format("Flying - height %.0f", main.Position.Y), GREEN)
+        end))
+end
 -- Mining auto-equip toggle
 MineAutoEquipBtn.MouseButton1Click:Connect(function()
         State.mineAutoEquip = not State.mineAutoEquip
