@@ -1259,7 +1259,8 @@ BowAutoEquipBtn.MouseButton1Click:Connect(function()
                 BowAutoEquipBtn.BackgroundColor3 = Theme.Elevated
                 BowAutoEquipBtn.TextColor3 = Theme.Text
         end
-end)
+
+    end)
 end
 
 -- ================================================================
@@ -1267,7 +1268,7 @@ end
 -- ================================================================
 do
         local mountCard = card(FightPage, 3, "Mounts Mod (Sandy)")
-        caption(mountCard, 1, "Fly: move with WASD / joystick, look up to climb, look down to dive. Noclip works only while you ride your mount.")
+        caption(mountCard, 1, "Fly: move with WASD / joystick, look up to climb, look down to dive. The mount and you face where the camera looks. Noclip works only while you ride your mount.")
         local FlyBtn = actionButton(mountCard, 2, "Mount Fly: OFF")
         local FlySpeedDown, FlySpeedUp, FlySpeedLabel = stepper(mountCard, 3, "Fly speed: 80", 20, 300)
         local NoclipBtn = actionButton(mountCard, 4, "Noclip Mount + Player: OFF")
@@ -1276,26 +1277,27 @@ do
         local flyOn, noclipOn = false, false
         local flySpeed = 80
         local curVel = Vector3.zero
+        local lastFlat = Vector3.new(0, 0, -1)
         local takenScript = nil
+        local bv, bg = nil, nil
         local noclipOriginals = setmetatable({}, { __mode = "k" })
         local controls = nil
         pcall(function()
                 controls = require(LocalPlayer.PlayerScripts:WaitForChild("PlayerModule", 3)):GetControls()
         end)
 
+        local GREEN, ORANGE, DIM = Color3.fromRGB(100, 255, 150), Color3.fromRGB(255, 180, 80), Color3.fromRGB(140, 150, 180)
         local function setStatus(text, color)
                 MountStatus.Text = text
                 MountStatus.TextColor3 = color
         end
-        local GREEN, ORANGE, DIM = Color3.fromRGB(100, 255, 150), Color3.fromRGB(255, 180, 80), Color3.fromRGB(140, 150, 180)
-
         local function setBtn(btn, text, on)
                 btn.Text = text
                 btn.BackgroundColor3 = on and Theme.Accent or Theme.Elevated
                 btn.TextColor3 = on and Theme.AccentText or Theme.Text
         end
 
-        -- returns mount, primary part, humanoid while you sit on YOUR mount
+        -- returns mount, primary part while you sit on YOUR mount
         local function getMountState()
                 local mounts = workspace:FindFirstChild("Mounts")
                 local mount = mounts and mounts:FindFirstChild(LocalPlayer.UserId .. "_Mount")
@@ -1304,12 +1306,12 @@ do
                 local seat = hum and hum.SeatPart
                 if mount and seat and seat:IsDescendantOf(mount) then
                         local pp = mount.PrimaryPart or mount:FindFirstChild("HumanoidRootPart")
-                        if pp then return mount, pp, hum end
+                        if pp then return mount, pp end
                 end
                 return nil
         end
 
-        -- the mount's own driving script fights fly, so pause it while flying
+        -- pause the mount's own driving script while flying
         local function takeOver(mount)
                 if takenScript and takenScript.Parent then return end
                 local s = mount:FindFirstChild("PickedTheCar", true)
@@ -1319,7 +1321,14 @@ do
                         pcall(function() s.Disabled = true end)
                 end
         end
+
+        local function destroyMovers()
+                if bv then bv:Destroy() bv = nil end
+                if bg then bg:Destroy() bg = nil end
+        end
+
         local function release()
+                destroyMovers()
                 if takenScript then
                         local s = takenScript
                         takenScript = nil
@@ -1329,6 +1338,29 @@ do
                         end
                 end
                 curVel = Vector3.zero
+        end
+
+        -- BodyVelocity holds the mount in place (cancels gravity), BodyGyro turns it
+        local function ensureMovers(pp)
+                if not (bv and bv.Parent == pp) then
+                        if bv then bv:Destroy() end
+                        bv = Instance.new("BodyVelocity")
+                        bv.Name = "SandyFlyBV"
+                        bv.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
+                        bv.P = 1e5
+                        bv.Velocity = Vector3.zero
+                        bv.Parent = pp
+                end
+                if not (bg and bg.Parent == pp) then
+                        if bg then bg:Destroy() end
+                        bg = Instance.new("BodyGyro")
+                        bg.Name = "SandyFlyBG"
+                        bg.MaxTorque = Vector3.new(math.huge, math.huge, math.huge)
+                        bg.P = 2e4
+                        bg.D = 1e3
+                        bg.CFrame = pp.CFrame
+                        bg.Parent = pp
+                end
         end
 
         local function getMove()
@@ -1366,7 +1398,7 @@ do
                 FlySpeedLabel.Text = "Fly speed: " .. flySpeed
         end)
 
-        -- noclip: before physics each step, mount + player only while riding
+        -- noclip (mount + player, only while riding your mount)
         track(RunService.Stepped:Connect(function()
                 if not noclipOn then return end
                 local mount = getMountState()
@@ -1384,7 +1416,7 @@ do
         end))
 
         -- fly
-        track(RunService.Heartbeat:Connect(function(dt)
+        track(RunService.Heartbeat:Connect(function()
                 if not flyOn then return end
                 local mount, pp = getMountState()
                 if not mount then
@@ -1393,6 +1425,7 @@ do
                         return
                 end
                 takeOver(mount)
+                ensureMovers(pp)
 
                 local cam = workspace.CurrentCamera
                 local mv = getMove()
@@ -1400,18 +1433,19 @@ do
                 if UserInputService:IsKeyDown(Enum.KeyCode.Space) then dir = dir + Vector3.new(0, 0.7, 0) end
                 if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then dir = dir - Vector3.new(0, 0.7, 0) end
 
-                local target = Vector3.zero
+                -- no input = zero velocity = perfectly still
                 if dir.Magnitude > 0.05 then
-                        target = dir.Unit * flySpeed
-                        local flat = Vector3.new(dir.X, 0, dir.Z)
-                        if flat.Magnitude > 0.05 then
-                                local pos = pp.Position
-                                pp.CFrame = pp.CFrame:Lerp(CFrame.lookAt(pos, pos + flat), math.clamp(dt * 12, 0, 1))
-                        end
+                        curVel = dir.Unit * flySpeed
+                else
+                        curVel = Vector3.zero
                 end
-                curVel = curVel:Lerp(target, math.clamp(dt * 10, 0, 1))
-                pp.AssemblyLinearVelocity = curVel
-                pp.AssemblyAngularVelocity = Vector3.zero
+                bv.Velocity = curVel
+
+                -- face where the camera looks (like shift lock)
+                local look = cam.CFrame.LookVector
+                local flat = Vector3.new(look.X, 0, look.Z)
+                if flat.Magnitude > 0.01 then lastFlat = flat.Unit end
+                bg.CFrame = CFrame.lookAt(pp.Position, pp.Position + lastFlat)
 
                 setStatus(string.format("Flying - height %.0f", pp.Position.Y), GREEN)
         end))
