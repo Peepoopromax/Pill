@@ -1027,18 +1027,32 @@ BowAutoEquipBtn.MouseButton1Click:Connect(function()
 end)
 end
 
+-- Mining auto-equip toggle
+MineAutoEquipBtn.MouseButton1Click:Connect(function()
+        State.mineAutoEquip = not State.mineAutoEquip
+        if State.mineAutoEquip then
+                MineAutoEquipBtn.Text = "Auto-Equip Pickaxe: ON"
+                MineAutoEquipBtn.BackgroundColor3 = Theme.Accent
+                MineAutoEquipBtn.TextColor3 = Theme.AccentText
+        else
+                MineAutoEquipBtn.Text = "Auto-Equip Pickaxe: OFF"
+                MineAutoEquipBtn.BackgroundColor3 = Theme.Elevated
+                MineAutoEquipBtn.TextColor3 = Theme.Text
+        end
+end)
 -- ================================================================
 -- // WEAPON MOD (Fight tab)
 -- ================================================================
 do
         local modCard = card(FightPage, 2, "Weapon Mod")
-        caption(modCard, 1, "Bows: shortens startup, cooldown and endlag. Client-side, the server may still enforce its own timing.")
+        caption(modCard, 1, "Bows: faster charge and no cooldown lock. Client-side, the server may still enforce its own timing.")
         local ModBtn = actionButton(modCard, 2, "Bow Mod: OFF")
-        local ModDown, ModUp, ModLabel = stepper(modCard, 3, "Bow time: 50% of normal", 0.01, 1.0)
+        local ModDown, ModUp, ModLabel = stepper(modCard, 3, "Bow charge time: 50% of normal", 0.01, 1.0)
         local ModStatus = statusLabel(modCard, 4, "Idle")
+        local LockBtn = actionButton(modCard, 5, "Skip Bow Cooldown Lock: OFF")
 
         local mod = { on = false, mult = 0.5 }
-        local ATTRS = { "Startup", "Cooldown", "Endlag" }
+        local ATTRS = { "Startup" }
         local originals = setmetatable({}, { __mode = "k" }) -- tool -> { attrName = originalValue }
 
         local function applyTool(tool)
@@ -1087,7 +1101,7 @@ do
 
         local function refreshLabel()
                 local pct = mod.mult * 100
-                ModLabel.Text = "Bow time: " .. (pct < 10 and string.format("%.0f", pct) or string.format("%.0f", pct)) .. "% of normal"
+                ModLabel.Text = "Bow charge time: " .. string.format("%.0f", pct) .. "% of normal"
         end
 
         ModBtn.MouseButton1Click:Connect(function()
@@ -1124,21 +1138,32 @@ do
                         end
                 end
         end)
-end
--- Mining auto-equip toggle
-MineAutoEquipBtn.MouseButton1Click:Connect(function()
-        State.mineAutoEquip = not State.mineAutoEquip
-        if State.mineAutoEquip then
-                MineAutoEquipBtn.Text = "Auto-Equip Pickaxe: ON"
-                MineAutoEquipBtn.BackgroundColor3 = Theme.Accent
-                MineAutoEquipBtn.TextColor3 = Theme.AccentText
-        else
-                MineAutoEquipBtn.Text = "Auto-Equip Pickaxe: OFF"
-                MineAutoEquipBtn.BackgroundColor3 = Theme.Elevated
-                MineAutoEquipBtn.TextColor3 = Theme.Text
-        end
-end)
 
+        -- Skip cooldown lock (removes the client-side lock objects while a bow is held)
+        local lockOn = false
+        LockBtn.MouseButton1Click:Connect(function()
+                lockOn = not lockOn
+                LockBtn.Text = "Skip Bow Cooldown Lock: " .. (lockOn and "ON" or "OFF")
+                LockBtn.BackgroundColor3 = lockOn and Theme.Accent or Theme.Elevated
+                LockBtn.TextColor3 = lockOn and Theme.AccentText or Theme.Text
+        end)
+
+        RunService.Heartbeat:Connect(function()
+                if not lockOn then return end
+                local char = LocalPlayer.Character
+                if not char then return end
+                local tool = char:FindFirstChildOfClass("Tool")
+                if not (tool and tool:GetAttribute("Type") == "Bow") then return end -- bows only
+
+                for _, n in ipairs({ "Cooldown", "ClientCooldown" }) do
+                        local v = char:FindFirstChild(n)
+                        if v then v:Destroy() end
+                end
+                local st = LocalPlayer:FindFirstChild("Statuses")
+                local rc = st and st:FindFirstChild("RangedCooldown")
+                if rc then rc:Destroy() end
+        end)
+end
 -- Mob Farm auto-equip toggle
 MobAutoEquipBtn.MouseButton1Click:Connect(function()
         State.mobAutoEquip = not State.mobAutoEquip
