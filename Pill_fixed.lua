@@ -1267,91 +1267,155 @@ end
 -- ================================================================
 do
         local mountCard = card(FightPage, 3, "Mounts Mod (Sandy)")
-        caption(mountCard, 1, "Fly while riding your mount. Drive normally with your joystick, hold Up/Down (or Space/Shift) to change height.")
-        local FlyBtn = actionButton(mountCard, 2, "Fly: OFF")
-        local FlySpeedDown, FlySpeedUp, FlySpeedLabel = stepper(mountCard, 3, "Climb speed: 40", 10, 150)
-        local UpBtn = actionButton(mountCard, 4, "Hold: UP")
-        local DownBtn = actionButton(mountCard, 5, "Hold: DOWN")
-        local FlyStatus = statusLabel(mountCard, 6, "Idle")
+        caption(mountCard, 1, "Fly: move with WASD / joystick, look up to climb, look down to dive. Noclip works only while you ride your mount.")
+        local FlyBtn = actionButton(mountCard, 2, "Mount Fly: OFF")
+        local FlySpeedDown, FlySpeedUp, FlySpeedLabel = stepper(mountCard, 3, "Fly speed: 80", 20, 300)
+        local NoclipBtn = actionButton(mountCard, 4, "Noclip Mount + Player: OFF")
+        local MountStatus = statusLabel(mountCard, 5, "Idle")
 
-        local flyOn = false
-        local climb = 40
-        local upHeld, downHeld = false, false
+        local flyOn, noclipOn = false, false
+        local flySpeed = 80
+        local curVel = Vector3.zero
+        local takenScript = nil
+        local noclipOriginals = setmetatable({}, { __mode = "k" })
+        local controls = nil
+        pcall(function()
+                controls = require(LocalPlayer.PlayerScripts:WaitForChild("PlayerModule", 3)):GetControls()
+        end)
 
         local function setStatus(text, color)
-                FlyStatus.Text = text
-                FlyStatus.TextColor3 = color
+                MountStatus.Text = text
+                MountStatus.TextColor3 = color
+        end
+        local GREEN, ORANGE, DIM = Color3.fromRGB(100, 255, 150), Color3.fromRGB(255, 180, 80), Color3.fromRGB(140, 150, 180)
+
+        local function setBtn(btn, text, on)
+                btn.Text = text
+                btn.BackgroundColor3 = on and Theme.Accent or Theme.Elevated
+                btn.TextColor3 = on and Theme.AccentText or Theme.Text
+        end
+
+        -- returns mount, primary part, humanoid while you sit on YOUR mount
+        local function getMountState()
+                local mounts = workspace:FindFirstChild("Mounts")
+                local mount = mounts and mounts:FindFirstChild(LocalPlayer.UserId .. "_Mount")
+                local char = LocalPlayer.Character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                local seat = hum and hum.SeatPart
+                if mount and seat and seat:IsDescendantOf(mount) then
+                        local pp = mount.PrimaryPart or mount:FindFirstChild("HumanoidRootPart")
+                        if pp then return mount, pp, hum end
+                end
+                return nil
+        end
+
+        -- the mount's own driving script fights fly, so pause it while flying
+        local function takeOver(mount)
+                if takenScript and takenScript.Parent then return end
+                local s = mount:FindFirstChild("PickedTheCar", true)
+                if s then
+                        takenScript = s
+                        pcall(function() s.Enabled = false end)
+                        pcall(function() s.Disabled = true end)
+                end
+        end
+        local function release()
+                if takenScript then
+                        local s = takenScript
+                        takenScript = nil
+                        if s.Parent then
+                                pcall(function() s.Enabled = true end)
+                                pcall(function() s.Disabled = false end)
+                        end
+                end
+                curVel = Vector3.zero
+        end
+
+        local function getMove()
+                if controls then
+                        local ok, v = pcall(function() return controls:GetMoveVector() end)
+                        if ok and v then return v end
+                end
+                local k = function(c) return UserInputService:IsKeyDown(c) and 1 or 0 end
+                return Vector3.new(k(Enum.KeyCode.D) - k(Enum.KeyCode.A), 0, k(Enum.KeyCode.S) - k(Enum.KeyCode.W))
+        end
+
+        local function restoreCollision()
+                for part, orig in pairs(noclipOriginals) do
+                        if part.Parent then pcall(function() part.CanCollide = orig end) end
+                        noclipOriginals[part] = nil
+                end
         end
 
         FlyBtn.MouseButton1Click:Connect(function()
                 flyOn = not flyOn
-                FlyBtn.Text = "Fly: " .. (flyOn and "ON" or "OFF")
-                FlyBtn.BackgroundColor3 = flyOn and Theme.Accent or Theme.Elevated
-                FlyBtn.TextColor3 = flyOn and Theme.AccentText or Theme.Text
-                if not flyOn then
-                        setStatus("Stopped", Color3.fromRGB(140, 150, 180))
-                end
+                if not flyOn then release() setStatus("Stopped", DIM) end
+                setBtn(FlyBtn, "Mount Fly: " .. (flyOn and "ON" or "OFF"), flyOn)
         end)
-
+        NoclipBtn.MouseButton1Click:Connect(function()
+                noclipOn = not noclipOn
+                if not noclipOn then restoreCollision() end
+                setBtn(NoclipBtn, "Noclip Mount + Player: " .. (noclipOn and "ON" or "OFF"), noclipOn)
+        end)
         FlySpeedDown.MouseButton1Click:Connect(function()
-                climb = math.max(10, climb - 10)
-                FlySpeedLabel.Text = "Climb speed: " .. climb
+                flySpeed = math.max(20, flySpeed - 10)
+                FlySpeedLabel.Text = "Fly speed: " .. flySpeed
         end)
         FlySpeedUp.MouseButton1Click:Connect(function()
-                climb = math.min(150, climb + 10)
-                FlySpeedLabel.Text = "Climb speed: " .. climb
+                flySpeed = math.min(300, flySpeed + 10)
+                FlySpeedLabel.Text = "Fly speed: " .. flySpeed
         end)
 
-        -- hold buttons (work with touch and mouse)
-        local function hold(btn, setter)
-                btn.InputBegan:Connect(function(i)
-                        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
-                                setter(true)
+        -- noclip: before physics each step, mount + player only while riding
+        track(RunService.Stepped:Connect(function()
+                if not noclipOn then return end
+                local mount = getMountState()
+                if not mount then restoreCollision() return end
+                local function ghost(root)
+                        for _, p in ipairs(root:GetDescendants()) do
+                                if p:IsA("BasePart") and p.CanCollide then
+                                        if noclipOriginals[p] == nil then noclipOriginals[p] = true end
+                                        p.CanCollide = false
+                                end
                         end
-                end)
-                btn.InputEnded:Connect(function(i)
-                        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
-                                setter(false)
-                        end
-                end)
-        end
-        hold(UpBtn, function(v) upHeld = v end)
-        hold(DownBtn, function(v) downHeld = v end)
+                end
+                ghost(mount)
+                if LocalPlayer.Character then ghost(LocalPlayer.Character) end
+        end))
 
-        track(RunService.Heartbeat:Connect(function()
+        -- fly
+        track(RunService.Heartbeat:Connect(function(dt)
                 if not flyOn then return end
-
-                local mounts = workspace:FindFirstChild("Mounts")
-                local mount = mounts and mounts:FindFirstChild(LocalPlayer.UserId .. "_Mount")
+                local mount, pp = getMountState()
                 if not mount then
-                        setStatus("Mount not found - summon your mount", Color3.fromRGB(255, 180, 80))
+                        release()
+                        setStatus("Ride your mount first (summon it, then sit)", ORANGE)
                         return
                 end
+                takeOver(mount)
 
-                local char = LocalPlayer.Character
-                local hum = char and char:FindFirstChildOfClass("Humanoid")
-                local seat = hum and hum.SeatPart
-                if not (seat and seat:IsDescendantOf(mount)) then
-                        setStatus("Ride your mount first", Color3.fromRGB(255, 180, 80))
-                        return
+                local cam = workspace.CurrentCamera
+                local mv = getMove()
+                local dir = cam.CFrame.RightVector * mv.X + cam.CFrame.LookVector * (-mv.Z)
+                if UserInputService:IsKeyDown(Enum.KeyCode.Space) then dir = dir + Vector3.new(0, 0.7, 0) end
+                if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then dir = dir - Vector3.new(0, 0.7, 0) end
+
+                local target = Vector3.zero
+                if dir.Magnitude > 0.05 then
+                        target = dir.Unit * flySpeed
+                        local flat = Vector3.new(dir.X, 0, dir.Z)
+                        if flat.Magnitude > 0.05 then
+                                local pos = pp.Position
+                                pp.CFrame = pp.CFrame:Lerp(CFrame.lookAt(pos, pos + flat), math.clamp(dt * 12, 0, 1))
+                        end
                 end
-
-                local pp = mount.PrimaryPart or mount:FindFirstChild("HumanoidRootPart")
-                if not pp then return end
-
-                local up = upHeld or UserInputService:IsKeyDown(Enum.KeyCode.Space)
-                local down = downHeld or UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)
-                local vy = (up and climb or 0) - (down and climb or 0)
-
-                -- cancel gravity / hold altitude; horizontal movement stays with the mount's own script
-                local v = pp.AssemblyLinearVelocity
-                pp.AssemblyLinearVelocity = Vector3.new(v.X, vy, v.Z)
+                curVel = curVel:Lerp(target, math.clamp(dt * 10, 0, 1))
+                pp.AssemblyLinearVelocity = curVel
                 pp.AssemblyAngularVelocity = Vector3.zero
 
-                setStatus(string.format("Flying - height %.0f", pp.Position.Y), Color3.fromRGB(100, 255, 150))
+                setStatus(string.format("Flying - height %.0f", pp.Position.Y), GREEN)
         end))
 end
-
 -- Mining auto-equip toggle
 MineAutoEquipBtn.MouseButton1Click:Connect(function()
         State.mineAutoEquip = not State.mineAutoEquip
