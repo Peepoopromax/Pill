@@ -1026,7 +1026,115 @@ BowAutoEquipBtn.MouseButton1Click:Connect(function()
         end
 end)
 end
+-- ================================================================
+-- // WEAPON TWEAKS (Fight tab)
+-- ================================================================
+do
+        local tweakCard = card(FightPage, 2, "Weapon Tweaks")
+        caption(tweakCard, 1, "Client-side tweaks. The server may still enforce its own timing.")
+        local BowFastBtn = actionButton(tweakCard, 2, "Fast Bow Charge: OFF")
+        local BowMultDown, BowMultUp, BowMultLabel = stepper(tweakCard, 3, "Bow charge time: 50% of normal", 0.1, 1.0)
+        local StartupBtn = actionButton(tweakCard, 4, "Fast Staff/Gun Startup: OFF")
+        local StartDown, StartUp, StartLabel = stepper(tweakCard, 5, "Startup time: 30% of normal", 0.1, 1.0)
+        local TweakStatus = statusLabel(tweakCard, 6, "Idle")
 
+        local tweaks = {
+                bow = { on = false, mult = 0.5, types = { Bow = true }, default = 0.2, originals = setmetatable({}, { __mode = "k" }) },
+                startup = { on = false, mult = 0.3, types = { Staff = true, Gun = true }, default = 0, originals = setmetatable({}, { __mode = "k" }) },
+        }
+
+        local function applyTool(tool)
+                if not tool:IsA("Tool") then return 0 end
+                local t = tool:GetAttribute("Type")
+                local n = 0
+                for _, tw in pairs(tweaks) do
+                        if tw.on and tw.types[t] then
+                                local orig = tw.originals[tool]
+                                if orig == nil then
+                                        orig = tool:GetAttribute("Startup") or tw.default
+                                        tw.originals[tool] = orig
+                                end
+                                local target = orig * tw.mult
+                                if tool:GetAttribute("Startup") ~= target then
+                                        tool:SetAttribute("Startup", target)
+                                end
+                                n = n + 1
+                        end
+                end
+                return n
+        end
+
+        local function sweep()
+                local total = 0
+                local backpack = LocalPlayer:FindFirstChild("Backpack")
+                if backpack then
+                        for _, tool in ipairs(backpack:GetChildren()) do total = total + applyTool(tool) end
+                end
+                if LocalPlayer.Character then
+                        for _, tool in ipairs(LocalPlayer.Character:GetChildren()) do total = total + applyTool(tool) end
+                end
+                return total
+        end
+
+        local function restore(tw)
+                for tool, orig in pairs(tw.originals) do
+                        if tool.Parent then pcall(function() tool:SetAttribute("Startup", orig) end) end
+                        tw.originals[tool] = nil
+                end
+        end
+
+        local function setBtn(btn, text, on)
+                btn.Text = text
+                btn.BackgroundColor3 = on and Theme.Accent or Theme.Elevated
+                btn.TextColor3 = on and Theme.AccentText or Theme.Text
+        end
+
+        BowFastBtn.MouseButton1Click:Connect(function()
+                local tw = tweaks.bow
+                tw.on = not tw.on
+                if not tw.on then restore(tw) end
+                setBtn(BowFastBtn, "Fast Bow Charge: " .. (tw.on and "ON" or "OFF"), tw.on)
+        end)
+
+        StartupBtn.MouseButton1Click:Connect(function()
+                local tw = tweaks.startup
+                tw.on = not tw.on
+                if not tw.on then restore(tw) end
+                setBtn(StartupBtn, "Fast Staff/Gun Startup: " .. (tw.on and "ON" or "OFF"), tw.on)
+        end)
+
+        local function hookStepper(down, up, label, tw, text)
+                local function refresh()
+                        label.Text = text .. ": " .. math.floor(tw.mult * 100 + 0.5) .. "% of normal"
+                end
+                down.MouseButton1Click:Connect(function()
+                        tw.mult = math.max(0.1, math.floor((tw.mult - 0.1) * 10 + 0.5) / 10)
+                        refresh()
+                end)
+                up.MouseButton1Click:Connect(function()
+                        tw.mult = math.min(1.0, math.floor((tw.mult + 0.1) * 10 + 0.5) / 10)
+                        refresh()
+                end)
+                refresh()
+        end
+        hookStepper(BowMultDown, BowMultUp, BowMultLabel, tweaks.bow, "Bow charge time")
+        hookStepper(StartDown, StartUp, StartLabel, tweaks.startup, "Startup time")
+
+        -- keep applying to new / re-equipped weapons
+        task.spawn(function()
+                while true do
+                        task.wait(0.5)
+                        if tweaks.bow.on or tweaks.startup.on then
+                                local n = sweep()
+                                TweakStatus.Text = "Active - " .. n .. " weapons tweaked"
+                                TweakStatus.TextColor3 = Color3.fromRGB(100, 255, 150)
+                        else
+                                TweakStatus.Text = "Idle"
+                                TweakStatus.TextColor3 = Color3.fromRGB(140, 150, 180)
+                        end
+                end
+        end)
+end
 -- Mining auto-equip toggle
 MineAutoEquipBtn.MouseButton1Click:Connect(function()
         State.mineAutoEquip = not State.mineAutoEquip
