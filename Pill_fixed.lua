@@ -759,6 +759,95 @@ local SpamParryDownBtn, SpamParryUpBtn, SpamParryLenLabel = stepper(spamCard, 3,
 local SpamParryStatus = statusLabel(spamCard, 4, "Idle")
 
 -- ================================================================
+-- // INSTANT PROXIMITY PROMPT (Player tab)
+-- ================================================================
+do
+        local instantCard = card(PlayerPage, 3, "Instant Prompt")
+        caption(instantCard, 1, "Removes the hold time on every proximity prompt so you can open things instantly.")
+        local InstantBtn = actionButton(instantCard, 2, "Instant Prompt: OFF")
+        local InstantStatus = statusLabel(instantCard, 3, "Idle")
+
+        local enabled = false
+        local originals = setmetatable({}, { __mode = "k" }) -- prompt -> original HoldDuration
+        local watchers = setmetatable({}, { __mode = "k" })  -- prompt -> connection
+        local addedConn = nil
+        local count = 0
+
+        local function apply(prompt)
+                if not prompt:IsA("ProximityPrompt") then return end
+                if originals[prompt] == nil then
+                        originals[prompt] = prompt.HoldDuration
+                        count = count + 1
+                end
+                if prompt.HoldDuration ~= 0 then
+                        prompt.HoldDuration = 0
+                end
+                if not watchers[prompt] then
+                        -- if the game resets the hold time, set it back to 0
+                        watchers[prompt] = prompt:GetPropertyChangedSignal("HoldDuration"):Connect(function()
+                                if enabled and prompt.HoldDuration ~= 0 then
+                                        prompt.HoldDuration = 0
+                                end
+                        end)
+                end
+        end
+
+        local function setStatus()
+                if enabled then
+                        InstantStatus.Text = "Active - " .. count .. " prompts instant"
+                        InstantStatus.TextColor3 = Color3.fromRGB(100, 255, 150)
+                else
+                        InstantStatus.Text = "Stopped"
+                        InstantStatus.TextColor3 = Color3.fromRGB(140, 150, 180)
+                end
+        end
+
+        local function turnOn()
+                enabled = true
+                count = 0
+                for _, d in ipairs(workspace:GetDescendants()) do
+                        apply(d)
+                end
+                addedConn = workspace.DescendantAdded:Connect(function(d)
+                        if enabled then
+                                apply(d)
+                                setStatus()
+                        end
+                end)
+                setStatus()
+        end
+
+        local function turnOff()
+                enabled = false
+                if addedConn then addedConn:Disconnect() addedConn = nil end
+                for prompt, conn in pairs(watchers) do
+                        conn:Disconnect()
+                        watchers[prompt] = nil
+                end
+                for prompt, orig in pairs(originals) do
+                        if prompt.Parent then
+                                pcall(function() prompt.HoldDuration = orig end)
+                        end
+                        originals[prompt] = nil
+                end
+                count = 0
+                setStatus()
+        end
+
+        InstantBtn.MouseButton1Click:Connect(function()
+                if enabled then
+                        turnOff()
+                        InstantBtn.Text = "Instant Prompt: OFF"
+                        InstantBtn.BackgroundColor3 = Color3.fromRGB(120, 60, 160)
+                else
+                        turnOn()
+                        InstantBtn.Text = "Instant Prompt: ON"
+                        InstantBtn.BackgroundColor3 = Color3.fromRGB(180, 60, 80)
+                end
+        end)
+end
+
+-- ================================================================
 -- // AUTO > FARM  (ore mining + mob farm + camp farm + attack position)
 -- ================================================================
 local AutoFarmPage = newPage("AutoFarm")
