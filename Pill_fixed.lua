@@ -905,7 +905,7 @@ ChickenRangeDownBtn.MouseButton1Click:Connect(function()
         ChickenRangeLabel.Text = "Detect range: " .. tostring(State.chickenRange) .. " studs"
 end)
 ChickenRangeUpBtn.MouseButton1Click:Connect(function()
-        State.chickenRange = math.min(100, State.chickenRange + 5)
+        State.chickenRange = math.min(300, State.chickenRange + 10)
         ChickenRangeLabel.Text = "Detect range: " .. tostring(State.chickenRange) .. " studs"
 end)
 end
@@ -5390,26 +5390,34 @@ if nestHolder then
                                 ChickenStatus.TextColor3 = Color3.fromRGB(255, 200, 80)
 
                                 local chicken = nil
-                                while State.autoChickenFarm and not chicken do
-                                        chicken = findKillerChicken(State.chickenRange)
-                                        if not chicken then
-                                                local char = LocalPlayer.Character
-                                                local backpack = LocalPlayer:FindFirstChild("Backpack")
-                                                if char then
-                                                        local hum = char:FindFirstChildOfClass("Humanoid")
-                                                        local InChar = char:FindFirstChild("Egg of Pain")
-                                                        local eggInBackpack = backpack and backpack:FindFirstChild("Egg of Pain")
-                                                        if hum then
-                                                                if eggInChar then
-                                                                        pcall(function() hum:UnequipTools() end)
-                                                                elseif eggInBackpack then
-                                                                        pcall(function() hum:EquipTool(eggInBackpack) end)
-                                                                end
-                                                        end
-                                                end
-                                                task.wait(1)
-                                        end
-                                end
+    while State.autoChickenFarm and not chicken do
+        chicken = findKillerChicken(State.chickenRange)
+        if not chicken then
+                local char = LocalPlayer.Character
+                local backpack = LocalPlayer:FindFirstChild("Backpack")
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                local egg = (char and char:FindFirstChild("Egg of Pain")) or (backpack and backpack:FindFirstChild("Egg of Pain"))
+                if hum and egg then
+                        -- HOLD 2 sec (checks for chicken while holding)
+                        if egg.Parent ~= char then
+                                pcall(function() hum:EquipTool(egg) end)
+                        end
+                        local t0 = tick()
+                        while State.autoChickenFarm and (tick() - t0) < 2 do
+                                chicken = findKillerChicken(State.chickenRange)
+                                if chicken then break end
+                                task.wait(0.25)
+                        end
+                        -- UNHOLD 0.1 sec
+                        if not chicken then
+                                pcall(function() hum:UnequipTools() end)
+                                task.wait(0.1)
+                        end
+                else
+                        task.wait(1)
+                end
+        end
+    end
                                 if not State.autoChickenFarm then break end
 
                                 ChickenStatus.Text = "Killer Chicken found! Killing..."
