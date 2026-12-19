@@ -848,6 +848,101 @@ do
 end
 
 -- ================================================================
+-- // ANTI AFK + BANK + CABINET (Player tab)
+-- ================================================================
+do
+        -- number formatter: 1234567 -> 1,234,567
+        local function fmt(n)
+                local s = tostring(math.floor(tonumber(n) or 0))
+                local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+                return (out:gsub("^,", ""))
+        end
+
+        -- ---------- ANTI AFK ----------
+        local afkCard = card(PlayerPage, 4, "Anti AFK")
+        caption(afkCard, 1, "Stops the 20-minute idle kick so long farms keep running.")
+        local AfkBtn = actionButton(afkCard, 2, "Anti AFK: OFF")
+        local AfkStatus = statusLabel(afkCard, 3, "Idle")
+
+        local VirtualUser = game:GetService("VirtualUser")
+        local afkConn = nil
+        local pulses = 0
+
+        AfkBtn.MouseButton1Click:Connect(function()
+                if afkConn then
+                        afkConn:Disconnect()
+                        afkConn = nil
+                        AfkBtn.Text = "Anti AFK: OFF"
+                        AfkBtn.BackgroundColor3 = Theme.Elevated
+                        AfkBtn.TextColor3 = Theme.Text
+                        AfkStatus.Text = "Stopped"
+                        AfkStatus.TextColor3 = Color3.fromRGB(140, 150, 180)
+                else
+                        afkConn = track(LocalPlayer.Idled:Connect(function()
+                                pcall(function()
+                                        VirtualUser:CaptureController()
+                                        VirtualUser:ClickButton2(Vector2.new())
+                                end)
+                                pulses = pulses + 1
+                                AfkStatus.Text = "Active - blocked " .. pulses .. " idle kick(s)"
+                        end))
+                        AfkBtn.Text = "Anti AFK: ON"
+                        AfkBtn.BackgroundColor3 = Theme.Accent
+                        AfkBtn.TextColor3 = Theme.AccentText
+                        AfkStatus.Text = "Active - blocked " .. pulses .. " idle kick(s)"
+                        AfkStatus.TextColor3 = Color3.fromRGB(100, 255, 150)
+                end
+        end)
+
+        -- ---------- BANK GOLD ----------
+        local bankCard = card(PlayerPage, 5, "Bank")
+        local BankLabel = statusLabel(bankCard, 1, "Bank: ...")
+        local GoldLabel = statusLabel(bankCard, 2, "Gold on you: ...")
+
+        task.spawn(function()
+                while true do
+                        local stats = LocalPlayer:FindFirstChild("PlayerStats")
+                        local bank = stats and stats:FindFirstChild("Bank")
+                        local gold = stats and stats:FindFirstChild("Gold")
+                        if bank then
+                                BankLabel.Text = "Bank: " .. fmt(bank.Value) .. " gold"
+                                BankLabel.TextColor3 = Color3.fromRGB(255, 215, 90)
+                        else
+                                BankLabel.Text = "Bank: not found"
+                        end
+                        if gold then
+                                GoldLabel.Text = "Gold on you: " .. fmt(gold.Value)
+                                GoldLabel.TextColor3 = Color3.fromRGB(255, 235, 150)
+                        else
+                                GoldLabel.Text = "Gold on you: not found"
+                        end
+                        task.wait(1)
+                end
+        end)
+
+        -- ---------- OPEN CABINET ANYWHERE ----------
+        local cabCard = card(PlayerPage, 6, "Cabinet")
+        caption(cabCard, 1, "Opens the cabinet / equipment menu from anywhere.")
+        local CabBtn = actionButton(cabCard, 2, "Open Cabinet")
+        local CabStatus = statusLabel(cabCard, 3, "Idle")
+
+        CabBtn.MouseButton1Click:Connect(function()
+                local ok, err = pcall(function()
+                        local gui = LocalPlayer.PlayerGui:FindFirstChild("ScreenGui")
+                        local ui = require(gui.UIModule)
+                        ui.Show("Equipment")
+                end)
+                if ok then
+                        CabStatus.Text = "Opened"
+                        CabStatus.TextColor3 = Color3.fromRGB(100, 255, 150)
+                else
+                        CabStatus.Text = "Failed: " .. tostring(err)
+                        CabStatus.TextColor3 = Color3.fromRGB(255, 120, 120)
+                end
+        end)
+end
+
+-- ================================================================
 -- // AUTO > FARM  (ore mining + mob farm + camp farm + attack position)
 -- ================================================================
 local AutoFarmPage = newPage("AutoFarm")
