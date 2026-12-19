@@ -1262,6 +1262,96 @@ BowAutoEquipBtn.MouseButton1Click:Connect(function()
 end)
 end
 
+-- ================================================================
+-- // MOUNTS MOD (SANDY) (Fight tab)
+-- ================================================================
+do
+        local mountCard = card(FightPage, 3, "Mounts Mod (Sandy)")
+        caption(mountCard, 1, "Fly while riding your mount. Drive normally with your joystick, hold Up/Down (or Space/Shift) to change height.")
+        local FlyBtn = actionButton(mountCard, 2, "Fly: OFF")
+        local FlySpeedDown, FlySpeedUp, FlySpeedLabel = stepper(mountCard, 3, "Climb speed: 40", 10, 150)
+        local UpBtn = actionButton(mountCard, 4, "Hold: UP")
+        local DownBtn = actionButton(mountCard, 5, "Hold: DOWN")
+        local FlyStatus = statusLabel(mountCard, 6, "Idle")
+
+        local flyOn = false
+        local climb = 40
+        local upHeld, downHeld = false, false
+
+        local function setStatus(text, color)
+                FlyStatus.Text = text
+                FlyStatus.TextColor3 = color
+        end
+
+        FlyBtn.MouseButton1Click:Connect(function()
+                flyOn = not flyOn
+                FlyBtn.Text = "Fly: " .. (flyOn and "ON" or "OFF")
+                FlyBtn.BackgroundColor3 = flyOn and Theme.Accent or Theme.Elevated
+                FlyBtn.TextColor3 = flyOn and Theme.AccentText or Theme.Text
+                if not flyOn then
+                        setStatus("Stopped", Color3.fromRGB(140, 150, 180))
+                end
+        end)
+
+        FlySpeedDown.MouseButton1Click:Connect(function()
+                climb = math.max(10, climb - 10)
+                FlySpeedLabel.Text = "Climb speed: " .. climb
+        end)
+        FlySpeedUp.MouseButton1Click:Connect(function()
+                climb = math.min(150, climb + 10)
+                FlySpeedLabel.Text = "Climb speed: " .. climb
+        end)
+
+        -- hold buttons (work with touch and mouse)
+        local function hold(btn, setter)
+                btn.InputBegan:Connect(function(i)
+                        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+                                setter(true)
+                        end
+                end)
+                btn.InputEnded:Connect(function(i)
+                        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+                                setter(false)
+                        end
+                end)
+        end
+        hold(UpBtn, function(v) upHeld = v end)
+        hold(DownBtn, function(v) downHeld = v end)
+
+        track(RunService.Heartbeat:Connect(function()
+                if not flyOn then return end
+
+                local mounts = workspace:FindFirstChild("Mounts")
+                local mount = mounts and mounts:FindFirstChild(LocalPlayer.UserId .. "_Mount")
+                if not mount then
+                        setStatus("Mount not found - summon your mount", Color3.fromRGB(255, 180, 80))
+                        return
+                end
+
+                local char = LocalPlayer.Character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                local seat = hum and hum.SeatPart
+                if not (seat and seat:IsDescendantOf(mount)) then
+                        setStatus("Ride your mount first", Color3.fromRGB(255, 180, 80))
+                        return
+                end
+
+                local pp = mount.PrimaryPart or mount:FindFirstChild("HumanoidRootPart")
+                if not pp then return end
+
+                local up = upHeld or UserInputService:IsKeyDown(Enum.KeyCode.Space)
+                local down = downHeld or UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)
+                local vy = (up and climb or 0) - (down and climb or 0)
+
+                -- cancel gravity / hold altitude; horizontal movement stays with the mount's own script
+                local v = pp.AssemblyLinearVelocity
+                pp.AssemblyLinearVelocity = Vector3.new(v.X, vy, v.Z)
+                pp.AssemblyAngularVelocity = Vector3.zero
+
+                setStatus(string.format("Flying - height %.0f", pp.Position.Y), Color3.fromRGB(100, 255, 150))
+        end))
+end
+
 -- Mining auto-equip toggle
 MineAutoEquipBtn.MouseButton1Click:Connect(function()
         State.mineAutoEquip = not State.mineAutoEquip
