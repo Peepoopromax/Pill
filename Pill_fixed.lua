@@ -1619,20 +1619,24 @@ do
                 takeOver(boat)
                 ensureMovers(main)
 
-                local cam = workspace.CurrentCamera
+                                local cam = workspace.CurrentCamera
                 local mv = getMove()
-                local dir = cam.CFrame.RightVector * mv.X + cam.CFrame.LookVector * (-mv.Z)
+
+                -- boat points exactly where the camera looks, any angle (capped at 89 deg so it never flips at straight up/down)
+                local look = cam.CFrame.LookVector
+                local flat = Vector3.new(look.X, 0, look.Z)
+                if flat.Magnitude > 0.01 then lastFlat = flat.Unit end
+                local pitch = math.clamp(math.asin(math.clamp(look.Y, -1, 1)), -math.rad(89), math.rad(89))
+                local face = lastFlat * math.cos(pitch) + Vector3.new(0, math.sin(pitch), 0)
+
+                local dir = cam.CFrame.RightVector * mv.X + face * (-mv.Z)
                 if UserInputService:IsKeyDown(Enum.KeyCode.Space) then dir = dir + Vector3.new(0, 0.7, 0) end
                 if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then dir = dir - Vector3.new(0, 0.7, 0) end
 
                 -- no input = zero velocity = perfectly still
                 bv.Velocity = (dir.Magnitude > 0.05) and (dir.Unit * flySpeed) or Vector3.zero
 
-                -- face where the camera looks
-                local look = cam.CFrame.LookVector
-                local flat = Vector3.new(look.X, 0, look.Z)
-                if flat.Magnitude > 0.01 then lastFlat = flat.Unit end
-                bg.CFrame = CFrame.lookAt(main.Position, main.Position + lastFlat) * CFrame.Angles(0, BOAT_YAW_OFFSET, 0)
+                bg.CFrame = CFrame.lookAt(main.Position, main.Position + face) * CFrame.Angles(0, BOAT_YAW_OFFSET, 0)
 
                 setStatus(string.format("Flying - height %.0f", main.Position.Y), GREEN)
         end))
