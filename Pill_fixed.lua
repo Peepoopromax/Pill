@@ -1619,10 +1619,10 @@ do
                 takeOver(boat)
                 ensureMovers(main)
 
-                                local cam = workspace.CurrentCamera
+                local cam = workspace.CurrentCamera
                 local mv = getMove()
 
-                -- boat points exactly where the camera looks, any angle (capped at 89 deg so it never flips at straight up/down)
+                -- boat points exactly where the camera looks, any angle (capped at 89 deg so it never flips)
                 local look = cam.CFrame.LookVector
                 local flat = Vector3.new(look.X, 0, look.Z)
                 if flat.Magnitude > 0.01 then lastFlat = flat.Unit end
