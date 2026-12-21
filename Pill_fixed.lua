@@ -942,6 +942,630 @@ do
         end)
 end
 
+
+-- ================================================================
+-- // BUILD OPTIMIZER (Player tab)
+-- ================================================================
+do
+        local RS = game:GetService("ReplicatedStorage")
+        local okE, Ench = pcall(function() return require(RS:WaitForChild("EnchantsModule", 5)) end)
+        if not (okE and type(Ench) == "table") then Ench = nil end
+        local okS, SkillMod = pcall(function() return require(RS:WaitForChild("Modules", 5):WaitForChild("SkillTree", 5)) end)
+        if not (okS and type(SkillMod) == "table") then SkillMod = nil end
+
+        -- ---------- assumptions (NOT in the client files, adjust after testing) ----------
+        local CRIT_MULT = 2.0          -- crit damage multiplier
+        local MANA_REGEN = 4           -- staff mana regen per second
+        local REGEN_HP_PER_POINT = 2   -- hp/sec per point of the Regeneration stat
+        local statScale = 0.02         -- weapon damage +2% per relevant stat point (stepper below)
+        local calib = 1                -- game DPS / model DPS (set by the Calibrate button)
+
+        local STAT_KEYS = { "Strength", "Dexterity", "Intellect", "Agility", "Defense", "CritChance", "MaxHealth", "MaxMana", "Regeneration" }
+        local GEMS = { "Blood", "Charm", "Dark", "Explosive", "Fire", "Frost", "Light", "Lightning" }
+        local WEAPON_TYPES = { Sword = true, Bow = true, Gun = true, Staff = true }
+        local AUTO = "Auto (best owned)"
+
+        local baseHP, playerLevel = 100, 1
+
+        -- ---------- data helpers ----------
+        local attrCache = setmetatable({}, { __mode = "k" })
+        local function numAttrs(inst)
+                if not inst then return {} end
+                local c = attrCache[inst]
+                if c then return c end
+                c = {}
+                for k, v in pairs(inst:GetAttributes()) do
+                        if type(v) == "number" then c[k] = v end
+                end
+                attrCache[inst] = c
+                return c
+        end
+
+        local function template(folder, name)
+                local f = RS:FindFirstChild(folder)
+                return f and f:FindFirstChild(name)
+        end
+
+        local reforgeMaps = {}
+        local function reforgeMap(listName)
+                if reforgeMaps[listName] then return reforgeMaps[listName] end
+                local m, keys = {}, {}
+                local list = Ench and Ench.Lists and Ench.Lists[listName]
+                if list then
+                        for _, e in ipairs(list) do
+                                m[e.Key] = e.Bonuses
+                                table.insert(keys, e.Key)
+                        end
+                end
+                reforgeMaps[listName] = { map = m, keys = keys }
+                return reforgeMaps[listName]
+        end
+
+        local upCache = {}
+        local function upgradeData(tm)
+                if upCache[tm] ~= nil then return upCache[tm] end
+                local res = false
+                local mod = tm:FindFirstChild("ToolModule")
+                if mod then
+                        local ok, md = pcall(require, mod)
+                        if ok and type(md) == "table" and type(md.MaxUpgradeEnchantData) == "table" then
+                                res = md.MaxUpgradeEnchantData
+                        end
+                end
+                upCache[tm] = res
+                return res
+        end
+
+        local function childNames(parent)
+                local out, seen = {}, {}
+                if parent then
+                        for _, c in ipairs(parent:GetChildren()) do
+                                if not seen[c.Name] then
+                                        seen[c.Name] = true
+                                        table.insert(out, c.Name)
+                                end
+                        end
+                end
+                table.sort(out)
+                return out
+        end
+
+        local function ownedWeapons()
+                local out, seen = {}, {}
+                local function scan(parent)
+                        if not parent then return end
+                        for _, t in ipairs(parent:GetChildren()) do
+                                if t:IsA("Tool") and not seen[t.Name] then
+                                        local tm = template("Tools", t.Name) or t
+                                        if WEAPON_TYPES[tm:GetAttribute("Type")] then
+                                                seen[t.Name] = true
+                                                table.insert(out, t.Name)
+                                        end
+                                end
+                        end
+                end
+                scan(LocalPlayer:FindFirstChild("Backpack"))
+                scan(LocalPlayer.Character)
+                table.sort(out)
+                return out
+        end
+
+        local function gameStat(name)
+                local as = LocalPlayer:FindFirstChild("ArmorStats")
+                local v = as and as:FindFirstChild(name)
+                return v and tonumber(v.Value) or 0
+        end
+
+        local function refreshPlayerData()
+                local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                baseHP = math.max(50, hum and (hum.MaxHealth - gameStat("MaxHealth")) or 100)
+                local ps = LocalPlayer:FindFirstChild("PlayerStats")
+                local lv = ps and ps:FindFirstChild("Level")
+                playerLevel = lv and tonumber(lv.Value) or 1
+        end
+
+        -- ---------- stats from armor / helmet / accessories (+ reforges) ----------
+        local function sumStats(pieces)
+                local S = {}
+                for _, k in ipairs(STAT_KEYS) do S[k] = 0 end
+                for _, p in ipairs(pieces) do
+                        local a = numAttrs(template(p.folder, p.name))
+                        for _, k in ipairs(STAT_KEYS) do
+                                if a[k] then S[k] = S[k] + a[k] end
+                        end
+                        if p.ref then
+                                local rm = reforgeMap(p.folder == "Accessories" and "Accessory" or "Armor")
+                                local bon = rm.map[p.ref]
+                                if bon then
+                                        local tier = a.Tier or 1
+                                        for k, v in pairs(bon) do
+                                                if S[k] ~= nil then
+                                                        if type(v) == "table" then
+                                                                S[k] = S[k] + (v[1] or 0) + (v[2] or 0) * tier
+                                                        elseif type(v) == "number" then
+                                                                S[k] = S[k] + v
+                                                        end
+                                                end
+                                        end
+                                end
+                        end
+                end
+                return S
+        end
+
+        -- ---------- weapon data: base attributes + max upgrades + reforge + gem ----------
+        local function weaponData(name, ref, gem, gp)
+                local tm = template("Tools", name)
+                if not tm then return nil end
+                local a = numAttrs(tm)
+                local ty = tm:GetAttribute("Type")
+                local D = {
+                        Type = ty, Damage = a.Damage or a.BaseDamage or 0, SwingSpeed = a.SwingSpeed or 1,
+                        Crit = a.CritChance or 0, Startup = a.Startup or (ty == "Bow" and 0.2 or 0),
+                        Cooldown = a.Cooldown or 0, Endlag = a.Endlag or 0, Shot = a.Shot or 1, ShotDelay = a.ShotDelay or 0,
+                        Ammo = (ty == "Gun") and a.MaxAmmo or nil, Reload = a.ReloadTime or 0, ManaCost = a.ManaCost or 0,
+                        dmgMult = 1, fire = false, lifesteal = 0, utility = 0,
+                }
+                local up = upgradeData(tm)
+                if up then
+                        if up.Damage then D.Damage = D.Damage + up.Damage end
+                        if up.SwingSpeed then D.SwingSpeed = D.SwingSpeed * up.SwingSpeed end
+                        if up.Cooldown then D.Cooldown = D.Cooldown * up.Cooldown end
+                        if up.CritChance then D.Crit = D.Crit + up.CritChance end
+                end
+                local listName = (ty == "Sword" and "Sword") or (ty == "Staff" and "Staff") or "Gun"
+                local bon = ref and reforgeMap(listName).map[ref]
+                if bon then
+                        for k, v in pairs(bon) do
+                                if type(v) == "number" then
+                                        if k == "Damage" then D.Damage = D.Damage * v
+                                        elseif k == "SwingSpeed" then D.SwingSpeed = D.SwingSpeed * v
+                                        elseif k == "CritChance" then D.Crit = D.Crit * v
+                                        elseif k == "Endlag" then D.Endlag = D.Endlag * v
+                                        elseif k == "Cooldown" then D.Cooldown = D.Cooldown * v
+                                        elseif k == "Startup" then D.Startup = D.Startup * v
+                                        elseif k == "ManaCost" then D.ManaCost = D.ManaCost * v
+                                        elseif k == "Count" then D.Shot = D.Shot * v
+                                        end
+                                end
+                        end
+                end
+                if gem == "Light" then
+                        if ty == "Sword" then
+                                D.SwingSpeed = D.SwingSpeed * (1 + 0.1 * gp)
+                        else
+                                D.Startup = D.Startup * (1 - 0.1 * gp)
+                                D.Cooldown = D.Cooldown * (1 - 0.1 * gp)
+                        end
+                elseif gem == "Charm" and ty ~= "Staff" then
+                        D.Crit = D.Crit + 0.1 * gp
+                elseif gem == "Explosive" and ty ~= "Staff" then
+                        D.dmgMult = D.dmgMult * (1 + 0.25 * ((gp - 1) * 0.5 + 1))
+                elseif gem == "Fire" then
+                        D.fire = gp
+                elseif gem == "Blood" then
+                        D.lifesteal = 0.1 * gp
+                elseif gem == "Dark" and ty == "Staff" then
+                        D.Damage = D.Damage * (1 + 0.1 * gp)
+                        D.ManaCost = D.ManaCost * (1 - 0.2 * gp)
+                elseif gem == "Frost" or gem == "Lightning" then
+                        D.utility = 0.05
+                end
+                return D
+        end
+
+        -- ---------- skills the model understands (effects written from the skill descriptions) ----------
+        local SKILLS = {
+                { name = "Charger", types = { Bow = true }, apply = function(l, c) c.startup = c.startup * 0.8 end },
+                { name = "Archery", types = { Bow = true }, apply = function(l, c) c.crit = c.crit + 0.25 if l == 2 then c.startup = c.startup * 0.5 end end },
+                { name = "Sharpshooter", types = { Bow = true, Gun = true }, apply = function(l, c) c.crit = c.crit + 0.10 if l == 2 then c.dmg = c.dmg * 1.25 end end },
+                { name = "Rampage", apply = function(l, c) c.dmg = c.dmg * 1.18 end },
+                { name = "Rude", apply = function(l, c) c.dmg = c.dmg * (l == 2 and 1.18 or 1.08) end },
+                { name = "Fearmonger", apply = function(l, c) c.dmg = c.dmg * (l == 2 and 1.10 or 1.05) end },
+                { name = "Bloodthirst", types = { Sword = true }, apply = function(l, c) c.bt = (l == 2) and 5 or 2 end },
+                { name = "Ineffable", types = { Staff = true }, apply = function(l, c) c.manaMult = c.manaMult * (l == 2 and 0.7 or 0.85) end },
+                { name = "Delicate", apply = function(l, c, S)
+                        local gap = math.max(0, 10 - S.Defense)
+                        c.crit = c.crit + math.min(0.2, 0.02 * gap)
+                        if l == 2 then c.critMult = c.critMult + math.min(0.15, 0.01 * gap) end
+                end },
+                { name = "Juggernaut", apply = function(l, c) table.insert(c.dr, l == 2 and 0.2 or 0.1) if l == 2 then c.dmg = c.dmg * 1.1 end end },
+                { name = "Vexation", apply = function(l, c) c.hpMult = c.hpMult * 0.5 table.insert(c.dr, l == 2 and 0.5 or 0.25) end },
+                { name = "Resilient", apply = function(l, c) table.insert(c.dr, 0.30) end },
+                { name = "Tank", apply = function(l, c) c.hpAdd = c.hpAdd + (l == 2 and 75 or 25) end },
+                { name = "Tenacity", apply = function(l, c) c.ehpMult = c.ehpMult * 1.1 end },
+        }
+
+        local function skillCost(name, level)
+                local info = SkillMod and SkillMod.Skills and SkillMod.Skills[name]
+                local c1 = info and info.Cost or 3
+                local c2 = info and info.AceCost or 6
+                if level == 1 then return c1 end
+                return c1 + c2 -- assumption: Ace costs base + ace
+        end
+
+        -- same stacking rule as MobHelper.CalculateDefense
+        local function stackDR(list)
+                table.sort(list, function(x, y) return x > y end)
+                local mult, f = 1, 1
+                for _, r in ipairs(list) do
+                        mult = mult * (1 - r * f)
+                        f = f * (1 - r * 0.4)
+                end
+                return math.max(mult, 0.05)
+        end
+
+        -- ---------- the model: score a whole build ----------
+        local function evaluate(b, goal, W)
+                local gp = (b.helmet and b.helmet.name == "Prism Crown") and 1.5 or 1
+                local D = weaponData(b.weapon, b.wref or nil, b.gem or nil, gp)
+                if not D then return -math.huge, {} end
+
+                local S = b.S
+                if not S then
+                        local pieces = {}
+                        if b.armor then pieces[#pieces + 1] = { folder = "Armors", name = b.armor.name, ref = b.armor.ref } end
+                        if b.helmet then pieces[#pieces + 1] = { folder = "Helmets", name = b.helmet.name, ref = b.helmet.ref } end
+                        for _, a in ipairs(b.acc or {}) do
+                                if a then pieces[#pieces + 1] = { folder = "Accessories", name = a.name, ref = a.ref } end
+                        end
+                        S = sumStats(pieces)
+                end
+
+                local c = { dmg = 1, crit = 0, startup = 1, swing = 1, critMult = CRIT_MULT, dr = {}, hpMult = 1, hpAdd = 0, ehpMult = 1, manaMult = 1, bt = 0 }
+                for _, sk in ipairs(SKILLS) do
+                        local lvl = b.skills and b.skills[sk.name]
+                        if lvl and (not sk.types or sk.types[D.Type]) then sk.apply(lvl, c, S) end
+                end
+
+                local statKey = (D.Type == "Sword" and "Strength") or (D.Type == "Staff" and "Intellect") or "Dexterity"
+                local crit = math.clamp(D.Crit + S.CritChance + c.crit, 0, 1)
+                local perHit = D.Damage * D.dmgMult * c.dmg * (1 + statScale * math.max(S[statKey], 0)) * (1 + crit * (c.critMult - 1))
+                local cost = D.ManaCost * c.manaMult
+                local startup = D.Startup * c.startup
+                local swing = math.max(D.SwingSpeed * c.swing, 0.05)
+                local pool = 20 + S.MaxMana + S.Intellect + (playerLevel - 1) * 10
+
+                -- simulate 30s of attacking
+                local events, t, mana, ammo, n = {}, 0, pool, D.Ammo, 0
+                while t < 30 and n < 400 do
+                        n = n + 1
+                        if D.Type == "Sword" then
+                                local rate = swing
+                                if c.bt > 0 then
+                                        rate = (25 + 1.5 * swing * c.bt) / (25 / swing + c.bt)
+                                end
+                                t = t + 1 / rate + D.Endlag
+                                events[#events + 1] = { t, perHit }
+                        else
+                                local cycle = math.max(0.05, startup + D.Cooldown + math.max(0, D.Shot - 1) * D.ShotDelay)
+                                if D.Type == "Staff" and cost > 0 then
+                                        if mana < cost then
+                                                t = t + (cost - mana) / MANA_REGEN
+                                                mana = cost
+                                        end
+                                        mana = mana - cost
+                                end
+                                t = t + cycle
+                                events[#events + 1] = { t, perHit * D.Shot }
+                                if D.Type == "Staff" then mana = math.min(pool, mana + MANA_REGEN * cycle) end
+                                if ammo then
+                                        ammo = ammo - 1
+                                        if ammo <= 0 then
+                                                t = t + D.Reload
+                                                ammo = D.Ammo
+                                        end
+                                end
+                        end
+                end
+
+                local dmgW, dmgSus, burst = 0, 0, 0
+                for i, e in ipairs(events) do
+                        if e[1] <= W then dmgW = dmgW + e[2] end
+                        if e[1] > 15 and e[1] <= 30 then dmgSus = dmgSus + e[2] end
+                        if i <= 3 then burst = burst + e[2] end
+                end
+                local dot = D.fire and (math.ceil(math.sqrt(0.15 * perHit)) * 2 * D.fire) or 0
+                local dps = dmgW / W + dot
+                local sus = dmgSus / 15 + dot
+
+                local hp = (baseHP + S.MaxHealth + c.hpAdd) * c.hpMult
+                local drList = { math.clamp(S.Defense * 0.002, -0.5, 0.6) }
+                for _, r in ipairs(c.dr) do drList[#drList + 1] = r end
+                local ehp = hp / stackDR(drList) * c.ehpMult * (1 + D.utility)
+                local heal = D.lifesteal * sus + S.Regeneration * REGEN_HP_PER_POINT
+
+                local score
+                if goal == "Burst" then score = burst
+                elseif goal == "Sustainable" then score = ehp + 25 * heal + 2 * sus
+                else score = dps + 0.25 * sus end
+                return score, { dps = dps, sus = sus, burst = burst, ehp = ehp, heal = heal, perHit = perHit, crit = crit }
+        end
+
+        -- ---------- search: coordinate ascent over reforge/gem, armor, helmet, accessories, skills ----------
+        local function optimize(weapon, goal, W, gemChoice, points, slots, opts)
+                local D0 = weaponData(weapon, nil, nil, 1)
+                if not D0 then return nil end
+                local b = { weapon = weapon, wref = false, gem = false, armor = false, helmet = false, acc = {}, skills = {} }
+                for i = 1, slots do b.acc[i] = false end
+
+                local gemOpts
+                if gemChoice == "Auto" then gemOpts = { false } for _, g in ipairs(GEMS) do gemOpts[#gemOpts + 1] = g end
+                elseif gemChoice == "None" then gemOpts = { false }
+                else gemOpts = { gemChoice } end
+
+                local listName = (D0.Type == "Sword" and "Sword") or (D0.Type == "Staff" and "Staff") or "Gun"
+                local wrefOpts = { false }
+                for _, k in ipairs(reforgeMap(listName).keys) do wrefOpts[#wrefOpts + 1] = k end
+
+                local evals = 0
+                local function sc()
+                        evals = evals + 1
+                        if evals % 120 == 0 then task.wait() end
+                        return (evaluate(b, goal, W))
+                end
+
+                local function accUsed(name, except)
+                        for i, a in ipairs(b.acc) do
+                                if i ~= except and a and a.name == name then return true end
+                        end
+                        return false
+                end
+
+                for pass = 1, 2 do
+                        -- weapon reforge + gem
+                        local bs, bg, br = -math.huge, b.gem, b.wref
+                        for _, g in ipairs(gemOpts) do
+                                for _, r in ipairs(wrefOpts) do
+                                        b.gem, b.wref = g, r
+                                        local s = sc()
+                                        if s > bs then bs, bg, br = s, g, r end
+                                end
+                        end
+                        b.gem, b.wref = bg, br
+
+                        -- armor + helmet
+                        for _, slot in ipairs({ "armor", "helmet" }) do
+                                local list = (slot == "armor") and opts.armors or opts.helmets
+                                local bestO, bestS = b[slot], sc()
+                                for _, o in ipairs(list) do
+                                        b[slot] = o
+                                        local s = sc()
+                                        if s > bestS then bestS, bestO = s, o end
+                                end
+                                b[slot] = bestO
+                        end
+
+                        -- accessories
+                        for i = 1, slots do
+                                local bestO, bestS = b.acc[i], sc()
+                                for _, o in ipairs(opts.accs) do
+                                        if not accUsed(o.name, i) then
+                                                b.acc[i] = o
+                                                local s = sc()
+                                                if s > bestS then bestS, bestO = s, o end
+                                        end
+                                end
+                                b.acc[i] = bestO
+                        end
+
+                        -- skills (greedy by gain per point)
+                        b.skills = {}
+                        local spent = 0
+                        while true do
+                                local base = sc()
+                                local bestGain, bestMove, bestDelta = 0, nil, 0
+                                for _, sk in ipairs(SKILLS) do
+                                        if not sk.types or sk.types[D0.Type] then
+                                                local cur = b.skills[sk.name] or 0
+                                                if cur < 2 then
+                                                        local nxt = cur + 1
+                                                        local delta = skillCost(sk.name, nxt) - (cur > 0 and skillCost(sk.name, cur) or 0)
+                                                        if spent + delta <= points then
+                                                                b.skills[sk.name] = nxt
+                                                                local s = sc()
+                                                                b.skills[sk.name] = (cur > 0) and cur or nil
+                                                                local gain = (s - base) / delta
+                                                                if gain > bestGain then bestGain, bestMove, bestDelta = gain, { sk.name, nxt }, delta end
+                                                        end
+                                                end
+                                        end
+                                end
+                                if not bestMove then break end
+                                b.skills[bestMove[1]] = bestMove[2]
+                                spent = spent + bestDelta
+                        end
+                        b.spent = spent
+                end
+
+                local score, info = evaluate(b, goal, W)
+                return b, score, info, D0.Type
+        end
+
+        -- ---------- UI ----------
+        local optCard = card(PlayerPage, 7, "Build Optimizer")
+        caption(optCard, 1, "Pick a weapon and a goal, then Run. Uses the game's own reforge, gem and skill data. Stat-to-damage scaling is an assumption: use Calibrate and the scaling stepper to tune it.")
+
+        local WepDown, WepUp, WepLabel = stepper(optCard, 2, "Weapon: " .. AUTO, 1, 1)
+        local GoalBtn = actionButton(optCard, 3, "Goal: DPS")
+        local WinDown, WinUp, WinLabel = stepper(optCard, 4, "DPS window: 5 s (sustained is checked at 15-30 s)", 3, 15)
+        local GemDown, GemUp, GemLabel = stepper(optCard, 5, "Gem: Auto (best)", 1, 1)
+        local SkDown, SkUp, SkLabel = stepper(optCard, 6, "Skill points to spend: 0", 0, 99)
+        local ScDown, ScUp, ScLabel = stepper(optCard, 7, "Stat scaling: 2.0% damage per point", 0, 10)
+        local SlotDown, SlotUp, SlotLabel = stepper(optCard, 8, "Accessory slots: 3", 1, 6)
+        local RunBtn = actionButton(optCard, 9, "Build Best Setup", "primary")
+        local CalBtn = actionButton(optCard, 10, "Calibrate (hit a mob for 10s)")
+        local Out = statusLabel(optCard, 11, "Idle")
+
+        local GREEN, RED, DIM = Color3.fromRGB(100, 255, 150), Color3.fromRGB(255, 120, 120), Color3.fromRGB(140, 150, 180)
+        local selWeapon, goal, window, gemSel, points, slots = AUTO, "DPS", 5, "Auto", 0, 3
+        pcall(function()
+                local sp = LocalPlayer.PlayerStats:FindFirstChild("SkillPoints")
+                if sp then points = math.floor(tonumber(sp.Value) or 0) end
+                slots = math.max(3, #childNames(LocalPlayer:FindFirstChild("EquippedAccessories")))
+        end)
+        SkLabel.Text = "Skill points to spend: " .. points
+        SlotLabel.Text = "Accessory slots: " .. slots
+
+        local function cycle(list, current, dir)
+                local idx = 1
+                for i, v in ipairs(list) do if v == current then idx = i end end
+                idx = ((idx - 1 + dir) % #list) + 1
+                return list[idx]
+        end
+        local function weaponChoices()
+                local l = { AUTO }
+                for _, w in ipairs(ownedWeapons()) do l[#l + 1] = w end
+                return l
+        end
+        local gemChoices = { "Auto", "None" }
+        for _, g in ipairs(GEMS) do gemChoices[#gemChoices + 1] = g end
+        local goals = { "DPS", "Burst", "Sustainable" }
+
+        WepDown.MouseButton1Click:Connect(function() selWeapon = cycle(weaponChoices(), selWeapon, -1) WepLabel.Text = "Weapon: " .. selWeapon end)
+        WepUp.MouseButton1Click:Connect(function() selWeapon = cycle(weaponChoices(), selWeapon, 1) WepLabel.Text = "Weapon: " .. selWeapon end)
+        GoalBtn.MouseButton1Click:Connect(function() goal = cycle(goals, goal, 1) GoalBtn.Text = "Goal: " .. goal end)
+        local function winText() WinLabel.Text = "DPS window: " .. window .. " s (sustained is checked at 15-30 s)" end
+        WinDown.MouseButton1Click:Connect(function() window = math.max(3, window - 1) winText() end)
+        WinUp.MouseButton1Click:Connect(function() window = math.min(15, window + 1) winText() end)
+        local function gemText() GemLabel.Text = "Gem: " .. (gemSel == "Auto" and "Auto (best)" or gemSel) end
+        GemDown.MouseButton1Click:Connect(function() gemSel = cycle(gemChoices, gemSel, -1) gemText() end)
+        GemUp.MouseButton1Click:Connect(function() gemSel = cycle(gemChoices, gemSel, 1) gemText() end)
+        SkDown.MouseButton1Click:Connect(function() points = math.max(0, points - 1) SkLabel.Text = "Skill points to spend: " .. points end)
+        SkUp.MouseButton1Click:Connect(function() points = math.min(99, points + 1) SkLabel.Text = "Skill points to spend: " .. points end)
+        local function scText() ScLabel.Text = string.format("Stat scaling: %.1f%% damage per point", statScale * 100) end
+        ScDown.MouseButton1Click:Connect(function() statScale = math.max(0, statScale - 0.005) scText() end)
+        ScUp.MouseButton1Click:Connect(function() statScale = math.min(0.10, statScale + 0.005) scText() end)
+        SlotDown.MouseButton1Click:Connect(function() slots = math.max(1, slots - 1) SlotLabel.Text = "Accessory slots: " .. slots end)
+        SlotUp.MouseButton1Click:Connect(function() slots = math.min(6, slots + 1) SlotLabel.Text = "Accessory slots: " .. slots end)
+
+        local function buildOpts()
+                local opts = { armors = {}, helmets = {}, accs = {} }
+                local armorRefs = reforgeMap("Armor").keys
+                local accRefs = reforgeMap("Accessory").keys
+                local function fill(dst, names, refs)
+                        for _, n in ipairs(names) do
+                                dst[#dst + 1] = { name = n, ref = false }
+                                for _, r in ipairs(refs) do dst[#dst + 1] = { name = n, ref = r } end
+                        end
+                end
+                fill(opts.armors, childNames(LocalPlayer:FindFirstChild("Armors")), armorRefs)
+                fill(opts.helmets, childNames(LocalPlayer:FindFirstChild("Helmets")), armorRefs)
+                fill(opts.accs, childNames(LocalPlayer:FindFirstChild("Accessories")), accRefs)
+                return opts
+        end
+
+        local function pieceText(p) return p and (p.name .. (p.ref and (" [" .. p.ref .. "]") or "")) or "none" end
+        local function f0(x) return string.format("%.0f", x) end
+
+        local busy = false
+        RunBtn.MouseButton1Click:Connect(function()
+                if busy then return end
+                if not Ench then
+                        Out.Text = "EnchantsModule not found, cannot optimize"
+                        Out.TextColor3 = RED
+                        return
+                end
+                busy = true
+                task.spawn(function()
+                        local ok, err = pcall(function()
+                                refreshPlayerData()
+                                local opts = buildOpts()
+                                local list = {}
+                                if selWeapon == AUTO then list = ownedWeapons() else list = { selWeapon } end
+                                if #list == 0 then
+                                        Out.Text = "No weapons found in your backpack"
+                                        Out.TextColor3 = RED
+                                        return
+                                end
+                                local best, bestScore, bestInfo, bestType = nil, -math.huge, nil, nil
+                                for i, w in ipairs(list) do
+                                        Out.Text = "Optimizing " .. w .. " (" .. i .. "/" .. #list .. ")..."
+                                        Out.TextColor3 = DIM
+                                        local b, s, info, ty = optimize(w, goal, window, gemSel, points, slots, opts)
+                                        if b and s > bestScore then best, bestScore, bestInfo, bestType = b, s, info, ty end
+                                end
+                                if not best then
+                                        Out.Text = "Could not read weapon data"
+                                        Out.TextColor3 = RED
+                                        return
+                                end
+                                local skillNames = {}
+                                for n, l in pairs(best.skills) do skillNames[#skillNames + 1] = n .. (l == 2 and " (Ace)" or "") end
+                                table.sort(skillNames)
+                                local accs = {}
+                                for _, a in ipairs(best.acc) do if a then accs[#accs + 1] = pieceText(a) end end
+                                local k = calib
+                                Out.Text = table.concat({
+                                        "BEST " .. string.upper(goal) .. " BUILD (" .. bestType .. ")",
+                                        "Weapon: " .. best.weapon .. " | reforge: " .. (best.wref or "none") .. " | gem: " .. (best.gem or "none"),
+                                        "Armor: " .. pieceText(best.armor),
+                                        "Helmet: " .. pieceText(best.helmet),
+                                        "Accessories: " .. (#accs > 0 and table.concat(accs, ", ") or "none"),
+                                        "Skills (" .. (best.spent or 0) .. " pts): " .. (#skillNames > 0 and table.concat(skillNames, ", ") or "none"),
+                                        string.format("DPS %ds: %s | Sustained: %s | Burst(3 hits): %s", window, f0(bestInfo.dps * k), f0(bestInfo.sus * k), f0(bestInfo.burst * k)),
+                                        string.format("Per hit: %s | Crit: %d%% | Effective HP: %s | Heal/s: %s", f0(bestInfo.perHit * k), math.floor(bestInfo.crit * 100), f0(bestInfo.ehp), f0(bestInfo.heal)),
+                                        calib == 1 and "(damage numbers are relative until you press Calibrate)" or "(damage numbers calibrated to your game DPS)",
+                                }, "\n")
+                                Out.TextColor3 = GREEN
+                        end)
+                        if not ok then
+                                Out.Text = "Error: " .. tostring(err)
+                                Out.TextColor3 = RED
+                        end
+                        busy = false
+                end)
+        end)
+
+        -- calibrate: compare the game's own DPS stat with the model's prediction for what you hold now
+        CalBtn.MouseButton1Click:Connect(function()
+                if busy then return end
+                busy = true
+                task.spawn(function()
+                        local ok, err = pcall(function()
+                                refreshPlayerData()
+                                local held = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Tool")
+                                local tm = held and (template("Tools", held.Name) or held)
+                                if not (held and tm and WEAPON_TYPES[tm:GetAttribute("Type")]) then
+                                        Out.Text = "Hold a weapon and hit a mob, then press Calibrate"
+                                        Out.TextColor3 = RED
+                                        return
+                                end
+                                local dpsStat = LocalPlayer.PlayerStats:FindFirstChild("DPS")
+                                if not dpsStat then
+                                        Out.Text = "PlayerStats.DPS not found"
+                                        Out.TextColor3 = RED
+                                        return
+                                end
+                                Out.Text = "Keep hitting a mob for 10 seconds..."
+                                Out.TextColor3 = DIM
+                                local peak = 0
+                                for _ = 1, 100 do
+                                        task.wait(0.1)
+                                        peak = math.max(peak, tonumber(dpsStat.Value) or 0)
+                                end
+                                local S = {}
+                                for _, key in ipairs(STAT_KEYS) do S[key] = gameStat(key) end
+                                local b = { weapon = held.Name, wref = held:GetAttribute("Enchant") or false, gem = held:GetAttribute("Gem") or false, skills = {}, S = S, acc = {} }
+                                local _, info = evaluate(b, "DPS", window)
+                                if not info.dps or info.dps <= 0 or peak <= 0 then
+                                        Out.Text = "Calibration failed (game DPS " .. f0(peak) .. ", model DPS " .. f0(info.dps or 0) .. "). Keep hitting a mob."
+                                        Out.TextColor3 = RED
+                                        return
+                                end
+                                calib = peak / info.dps
+                                Out.Text = string.format("Calibrated. Game DPS %s vs model %s, factor %.2f. Press Build Best Setup again.", f0(peak), f0(info.dps), calib)
+                                Out.TextColor3 = GREEN
+                        end)
+                        if not ok then
+                                Out.Text = "Error: " .. tostring(err)
+                                Out.TextColor3 = RED
+                        end
+                        busy = false
+                end)
+        end)
+end
+
 -- ================================================================
 -- // AUTO > FARM  (ore mining + mob farm + camp farm + attack position)
 -- ================================================================
