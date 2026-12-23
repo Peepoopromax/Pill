@@ -2891,16 +2891,18 @@ local function stopNoclip()
 end
 
 -- ================================================================
--- // AUTO HARVEST  (same detection + teleport as Ore Miner)
+-- // AUTO HARVEST  (materials like Luan Reed, Stoneflower, Sunbell ...)
+-- Material drops are parts cloned into workspace (named after the material)
+-- and collected by Touched (MaterialsModule.GiveMaterial).
 -- Pick names from the list, or type a name and press Enter.
--- Teleports under each part (flyUnderAndFacePart), noclips (startNoclip),
--- holds still when nothing is left.
+-- Teleports under each drop (flyUnderAndFacePart), touches it, holds still when none are left.
 -- ================================================================
 do
-	local HARVEST_COOLDOWN = 5
-	local HARVEST_HOLD_AFTER = 0.6
-	local HARVEST_TICK = 0.2
-	local HARVEST_SCAN = 1
+	local MaterialsFolder = ReplicatedStorage:FindFirstChild("Materials")
+	local HARVEST_COOLDOWN = 3
+	local HARVEST_HOLD_AFTER = 0.25
+	local HARVEST_TICK = 0.15
+	local HARVEST_SCAN = 0.5
 
 	local H = {
 		on = false,
@@ -2912,11 +2914,22 @@ do
 		status = "Idle",
 	}
 
+	local function materialNames()
+		local out = {}
+		if MaterialsFolder then
+			for _, c in ipairs(MaterialsFolder:GetChildren()) do
+				out[#out + 1] = c.Name
+			end
+		end
+		table.sort(out)
+		return out
+	end
+
 	local harvestCard = card(AutoFarmPage, 50, "Auto Harvest")
 	local HarvestBtn = actionButton(harvestCard, 1, "Auto Harvest: OFF")
-	local HSearch, HSelAll, HClrAll, HScroll, HSelLabel = searchSection(harvestCard, 2, "Type name or search...")
+	local HSearch, HSelAll, HClrAll, HScroll, HSelLabel = searchSection(harvestCard, 2, "Type material name or search...")
 	local HarvestStatus = statusLabel(harvestCard, 3, "Status: Idle")
-	caption(harvestCard, 4, "Pick names from the list, or type an exact name and press Enter to add it. Same detection as Ore Miner.")
+	caption(harvestCard, 4, "Pick materials from the list, or type an exact name and press Enter. Drops appear in the world when plants are cut; Auto Harvest touches them.")
 
 	local function updateLabel()
 		local names = {}
@@ -2931,7 +2944,7 @@ do
 			HSelLabel.Text = "Selected: " .. table.concat(names, ", ")
 			HSelLabel.TextColor3 = Color3.fromRGB(100, 200, 130)
 		else
-			HSelLabel.Text = "Selected: " .. #names .. " names"
+			HSelLabel.Text = "Selected: " .. #names .. " materials"
 			HSelLabel.TextColor3 = Color3.fromRGB(100, 200, 130)
 		end
 	end
@@ -2944,7 +2957,7 @@ do
 			end
 		end
 		local f = filter and string.lower(filter) or ""
-		for _, name in ipairs(getOreNames()) do
+		for _, name in ipairs(materialNames()) do
 			if f == "" or string.find(string.lower(name), f, 1, true) then
 				local btn = Instance.new("TextButton")
 				btn.Size = UDim2.new(1, 0, 0, 26)
@@ -2986,7 +2999,7 @@ do
 		local t = string.match(HSearch.Text, "^%s*(.-)%s*$")
 		if enterPressed and t ~= "" then
 			local exact = t
-			for _, n in ipairs(getOreNames()) do
+			for _, n in ipairs(materialNames()) do
 				if string.lower(n) == string.lower(t) then
 					exact = n
 				end
@@ -2998,7 +3011,7 @@ do
 		end
 	end)
 	HSelAll.MouseButton1Click:Connect(function()
-		for _, n in ipairs(getOreNames()) do
+		for _, n in ipairs(materialNames()) do
 			H.selected[n] = true
 		end
 		buildList(HSearch.Text)
@@ -3010,51 +3023,37 @@ do
 		updateLabel()
 	end)
 
+	-- Drops are parts parented directly to workspace, named after the material.
 	local function harvestParts()
 		local out = {}
-		for name in pairs(H.selected) do
-			for _, part in ipairs(getAllPartsOfOre(name)) do
-				out[#out + 1] = part
+		for _, c in ipairs(workspace:GetChildren()) do
+			if H.selected[c.Name] then
+				if c:IsA("BasePart") then
+					out[#out + 1] = c
+				elseif c:IsA("Model") and c.PrimaryPart then
+					out[#out + 1] = c.PrimaryPart
+				end
 			end
 		end
 		return out
 	end
 
-	local function findPrompt(part)
-		local p = part:FindFirstChildWhichIsA("ProximityPrompt", true)
-		if p then
-			return p
-		end
-		local m = part:FindFirstAncestorOfClass("Model")
-		return m and m:FindFirstChildWhichIsA("ProximityPrompt", true) or nil
-	end
-
-	local function collectNode(part)
-		local prompt = findPrompt(part)
-		if prompt and typeof(fireproximityprompt) == "function" then
-			fireproximityprompt(prompt)
-			return "prompt"
-		end
+	local function touchDrop(part)
 		local char = LocalPlayer.Character
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		if not char or not hum then
-			return nil
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		if not hrp then
+			return false
 		end
-		local tool = char:FindFirstChildOfClass("Tool")
-		if not tool then
-			local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
-			local spare = bp and bp:FindFirstChildOfClass("Tool")
-			if spare then
-				hum:EquipTool(spare)
-				task.wait(0.2)
-				tool = char:FindFirstChildOfClass("Tool")
-			end
+		if typeof(firetouchinterest) == "function" then
+			flyUnderAndFacePart(part)
+			task.wait(0.05)
+			firetouchinterest(hrp, part, 0)
+			task.wait(0.05)
+			firetouchinterest(hrp, part, 1)
+		else
+			hrp.CFrame = CFrame.new(part.Position)
 		end
-		if tool then
-			tool:Activate()
-			return "tool"
-		end
-		return nil
+		return true
 	end
 
 	local function harvestStep()
@@ -3076,28 +3075,19 @@ do
 			end
 		end
 		if not best then
-			if #H.parts == 0 then
-				H.status = "No parts found for selected names"
-			else
-				H.status = "Nothing left, holding still"
-			end
+			H.status = (#H.parts == 0) and "No drops in the world for selected materials" or "Nothing left, holding still"
 			if H.lastCF then
 				hrp.CFrame = H.lastCF
 			end
 			return
 		end
-		flyUnderAndFacePart(best)
-		task.wait(0.1)
-		H.lastCF = hrp.CFrame
-		local how = collectNode(best)
+		local name = best.Name
+		touchDrop(best)
 		task.wait(HARVEST_HOLD_AFTER)
 		H.done[best] = os.clock() + HARVEST_COOLDOWN
-		if how then
-			H.collected = H.collected + 1
-			H.status = "Collected " .. best.Name .. " (" .. how .. ")  total " .. H.collected
-		else
-			H.status = "No prompt or tool for " .. best.Name
-		end
+		H.collected = H.collected + 1
+		H.lastCF = hrp.CFrame
+		H.status = "Touched " .. name .. "  total " .. H.collected
 	end
 
 	HarvestBtn.MouseButton1Click:Connect(function()
@@ -3150,11 +3140,9 @@ do
 
 	task.spawn(function()
 		while true do
-			local ok, names = pcall(getOreNames)
-			local detected = ok and #names or 0
 			HarvestStatus.Text = "Status: " .. (H.on and H.status or "Idle")
-				.. "  |  Ore names detected: " .. detected
-				.. "  |  Parts: " .. #H.parts
+				.. "  |  Materials listed: " .. #materialNames()
+				.. "  |  Drops in world: " .. #H.parts
 			task.wait(0.5)
 		end
 	end)
