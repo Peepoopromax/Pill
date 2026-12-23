@@ -3016,62 +3016,62 @@ do
 	end
 
 	-- ===== breaking / interacting with one bush =====
+	-- ===== mobile tap on a bush (same VirtualInputManager touch call that Auto Rift uses) =====
+	local function tapPart(part)
+		local cam = workspace.CurrentCamera
+		local hrp = getHRP()
+		if not (cam and hrp and part.Parent) then return false end
+
+		-- aim the camera at the bush so it is on screen (camera type is restored right after)
+		local oldType = cam.CameraType
+		cam.CameraType = Enum.CameraType.Scriptable
+		cam.CFrame = CFrame.lookAt(hrp.Position + Vector3.new(0, 6, 10), part.Position)
+		task.wait(0.05)
+
+		local screen, onScreen = cam:WorldToViewportPoint(part.Position)
+		local ok = false
+		if onScreen and screen.Z > 0 then
+			local vim = game:GetService("VirtualInputManager")
+			ok = pcall(function()
+				vim:SendTouchEvent(true, screen.X, screen.Y, 1, game)
+				task.wait(0.12)
+				vim:SendTouchEvent(false, screen.X, screen.Y, 1, game)
+			end)
+		end
+
+		cam.CameraType = oldType or Enum.CameraType.Custom
+		return ok
+	end
+
 	local function tryBreak(t)
 		local item = t.inst
-		local hrp, hum, char = getHRP()
+		local hrp = standAt(t.part.Position)
 		if not hrp then return nil end
-		hrp = standAt(t.part.Position)
 		task.wait(0.1)
 
 		local used = {}
 
+		-- real prompt or click detector, if the bush has one
 		local prompt = item:FindFirstChildWhichIsA("ProximityPrompt", true)
 		if prompt and typeof(fireproximityprompt) == "function" then
 			pcall(fireproximityprompt, prompt)
 			table.insert(used, "prompt")
 		end
-
 		local click = item:FindFirstChildWhichIsA("ClickDetector", true)
 		if click and typeof(fireclickdetector) == "function" then
 			pcall(fireclickdetector, click)
 			table.insert(used, "click")
 		end
 
-		if typeof(firetouchinterest) == "function" and hrp then
-			local parts = {}
-			if item:IsA("BasePart") then table.insert(parts, item) end
-			for _, d in ipairs(item:GetDescendants()) do
-				if #parts >= 8 then break end
-				if d:IsA("BasePart") then table.insert(parts, d) end
-			end
-			for _, p in ipairs(parts) do
-				pcall(firetouchinterest, hrp, p, 0)
-				task.wait(0.03)
-				pcall(firetouchinterest, hrp, p, 1)
-			end
-			if #parts > 0 then table.insert(used, "touch") end
+		-- mobile: tap the bush on screen, repeat until it is gone (never swings a weapon)
+		local tapped = false
+		for _ = 1, 6 do
+			if not t.part.Parent or not item:IsDescendantOf(workspace) then break end
+			if tapPart(t.part) then tapped = true end
+			standAt(t.part.Position)
+			task.wait(0.35)
 		end
-
-		-- swing the tool you hold, or equip one from the backpack
-		local tool = char and char:FindFirstChildOfClass("Tool")
-		if not tool and char then
-			local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
-			local spare = bp and bp:FindFirstChildOfClass("Tool")
-			if spare and hum then
-				pcall(function() hum:EquipTool(spare) end)
-				task.wait(0.25)
-				tool = char:FindFirstChildOfClass("Tool")
-			end
-		end
-		if tool then
-			for _ = 1, 3 do
-				standAt(t.part.Position)
-				pcall(function() tool:Activate() end)
-				task.wait(0.25)
-				if not t.part.Parent then break end
-			end
-			table.insert(used, "tool")
-		end
+		if tapped then table.insert(used, "tap") end
 
 		if #used == 0 then return nil end
 		return table.concat(used, "+")
