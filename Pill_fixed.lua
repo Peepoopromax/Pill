@@ -2891,27 +2891,32 @@ local function stopNoclip()
 end
 
 -- ================================================================
--- // AUTO HARVEST  (materials like Luan Reed, Stoneflower, Sunbell ...)
--- Material drops are parts cloned into workspace (named after the material)
--- and collected by Touched (MaterialsModule.GiveMaterial).
--- Pick names from the list, or type a name and press Enter.
--- Teleports under each drop (flyUnderAndFacePart), touches it, holds still when none are left.
+-- // AUTO HARVEST
+--   Source 1: workspace.Bushes.<Zone>.<Bush>   (zones picked in the list)
+--             bush is harvested via ProximityPrompt / ClickDetector,
+--             else by touching its parts, else by activating a tool.
+--   Source 2: material drops parts in workspace named after a material
+--             (pick them in the materials list).
+-- Teleports under the target (flyUnderAndFacePart), holds still when nothing is left.
 -- ================================================================
 do
 	local MaterialsFolder = ReplicatedStorage:FindFirstChild("Materials")
-	local HARVEST_COOLDOWN = 3
-	local HARVEST_HOLD_AFTER = 0.25
+	local BUSHES_NAME = "Bushes"
+	local HARVEST_COOLDOWN = 4
+	local HARVEST_HOLD_AFTER = 0.35
 	local HARVEST_TICK = 0.15
-	local HARVEST_SCAN = 0.5
+	local HARVEST_SCAN = 0.75
 
 	local H = {
 		on = false,
-		selected = {},
-		parts = {},
+		zones = {},        -- zone name -> true
+		mats = {},         -- material name -> true
+		targets = {},      -- { inst = Instance, part = BasePart, kind = "bush"|"drop", label = string }
 		done = {},
 		lastCF = nil,
 		collected = 0,
 		status = "Idle",
+		debug = "",
 	}
 
 	local function materialNames()
@@ -2925,33 +2930,110 @@ do
 		return out
 	end
 
-	local harvestCard = card(AutoFarmPage, 50, "Auto Harvest")
-	local HarvestBtn = actionButton(harvestCard, 1, "Auto Harvest: OFF")
-	local HSearch, HSelAll, HClrAll, HScroll, HSelLabel = searchSection(harvestCard, 2, "Type material name or search...")
-	local HarvestStatus = statusLabel(harvestCard, 3, "Status: Idle")
-	caption(harvestCard, 4, "Pick materials from the list, or type an exact name and press Enter. Drops appear in the world when plants are cut; Auto Harvest touches them.")
+	local function zoneNames()
+		local out = {}
+		local root = workspace:FindFirstChild(BUSHES_NAME)
+		if root then
+			for _, z in ipairs(root:GetChildren()) do
+				out[#out + 1] = z.Name
+			end
+		end
+		table.sort(out)
+		return out
+	end
 
-	local function updateLabel()
+	local function selectedNames(set)
 		local names = {}
-		for n in pairs(H.selected) do
+		for n in pairs(set) do
 			names[#names + 1] = n
 		end
 		table.sort(names)
+		return names
+	end
+
+	local harvestCard = card(AutoFarmPage, 50, "Auto Harvest")
+	local HarvestBtn = actionButton(harvestCard, 1, "Auto Harvest: OFF")
+	local ZoneLabel = statusLabel(harvestCard, 2, "Bush zones (workspace.Bushes):")
+	local ZoneScroll = Instance.new("ScrollingFrame")
+	ZoneScroll.Size = UDim2.new(1, 0, 0, 110)
+	ZoneScroll.BackgroundColor3 = Theme.Surface
+	ZoneScroll.BorderSizePixel = 0
+	ZoneScroll.ScrollBarThickness = 4
+	ZoneScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+	ZoneScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	ZoneScroll.LayoutOrder = 3
+	ZoneScroll.Parent = harvestCard
+	corner(ZoneScroll, 10)
+	local zl = Instance.new("UIListLayout")
+	zl.Padding = UDim.new(0, 4)
+	zl.SortOrder = Enum.SortOrder.LayoutOrder
+	zl.Parent = ZoneScroll
+
+	local MatSearch, MatSelAll, MatClrAll, MatScroll, MatSelLabel = searchSection(harvestCard, 4, "Type material name or search...")
+	local HarvestStatus = statusLabel(harvestCard, 5, "Status: Idle")
+	local DebugLabel = caption(harvestCard, 6, "")
+
+	local function updateMatLabel()
+		local names = selectedNames(H.mats)
 		if #names == 0 then
-			HSelLabel.Text = "Selected: None"
-			HSelLabel.TextColor3 = Color3.fromRGB(255, 120, 120)
+			MatSelLabel.Text = "Materials selected: None"
+			MatSelLabel.TextColor3 = Color3.fromRGB(255, 120, 120)
 		elseif #names <= 3 then
-			HSelLabel.Text = "Selected: " .. table.concat(names, ", ")
-			HSelLabel.TextColor3 = Color3.fromRGB(100, 200, 130)
+			MatSelLabel.Text = "Materials selected: " .. table.concat(names, ", ")
+			MatSelLabel.TextColor3 = Color3.fromRGB(100, 200, 130)
 		else
-			HSelLabel.Text = "Selected: " .. #names .. " materials"
-			HSelLabel.TextColor3 = Color3.fromRGB(100, 200, 130)
+			MatSelLabel.Text = "Materials selected: " .. #names
+			MatSelLabel.TextColor3 = Color3.fromRGB(100, 200, 130)
 		end
 	end
 
-	local buildList
-	buildList = function(filter)
-		for _, child in ipairs(HScroll:GetChildren()) do
+	local function paintRow(btn, on)
+		if on then
+			btn.BackgroundColor3 = Color3.fromRGB(40, 120, 60)
+			btn.TextColor3 = Color3.fromRGB(200, 255, 200)
+		else
+			btn.BackgroundColor3 = Color3.fromRGB(30, 30, 45)
+			btn.TextColor3 = Color3.fromRGB(200, 220, 255)
+		end
+	end
+
+	local function rowButton(parent, text, onClick)
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1, -4, 0, 26)
+		btn.BorderSizePixel = 0
+		btn.Text = "  " .. text
+		btn.Font = Enum.Font.Gotham
+		btn.TextSize = 12
+		btn.TextXAlignment = Enum.TextXAlignment.Left
+		btn.AutoButtonColor = false
+		btn.Parent = parent
+		local bc = Instance.new("UICorner")
+		bc.CornerRadius = UDim.new(0, 6)
+		bc.Parent = btn
+		btn.MouseButton1Click:Connect(onClick)
+		return btn
+	end
+
+	local buildZones
+	buildZones = function()
+		for _, child in ipairs(ZoneScroll:GetChildren()) do
+			if child:IsA("TextButton") then
+				child:Destroy()
+			end
+		end
+		for _, z in ipairs(zoneNames()) do
+			local btn
+			btn = rowButton(ZoneScroll, z, function()
+				H.zones[z] = (not H.zones[z]) or nil
+				paintRow(btn, H.zones[z] == true)
+			end)
+			paintRow(btn, H.zones[z] == true)
+		end
+	end
+
+	local buildMats
+	buildMats = function(filter)
+		for _, child in ipairs(MatScroll:GetChildren()) do
 			if child:IsA("TextButton") then
 				child:Destroy()
 			end
@@ -2959,44 +3041,22 @@ do
 		local f = filter and string.lower(filter) or ""
 		for _, name in ipairs(materialNames()) do
 			if f == "" or string.find(string.lower(name), f, 1, true) then
-				local btn = Instance.new("TextButton")
-				btn.Size = UDim2.new(1, 0, 0, 26)
-				btn.BorderSizePixel = 0
-				btn.Text = "  " .. name
-				btn.Font = Enum.Font.Gotham
-				btn.TextSize = 12
-				btn.TextXAlignment = Enum.TextXAlignment.Left
-				btn.AutoButtonColor = false
-				btn.Parent = HScroll
-				local bc = Instance.new("UICorner")
-				bc.CornerRadius = UDim.new(0, 6)
-				bc.Parent = btn
-				local captured = name
-				if H.selected[captured] then
-					btn.BackgroundColor3 = Color3.fromRGB(40, 120, 60)
-					btn.TextColor3 = Color3.fromRGB(200, 255, 200)
-				else
-					btn.BackgroundColor3 = Color3.fromRGB(30, 30, 45)
-					btn.TextColor3 = Color3.fromRGB(200, 220, 255)
-				end
-				btn.MouseButton1Click:Connect(function()
-					if H.selected[captured] then
-						H.selected[captured] = nil
-					else
-						H.selected[captured] = true
-					end
-					buildList(HSearch.Text)
-					updateLabel()
+				local btn
+				btn = rowButton(MatScroll, name, function()
+					H.mats[name] = (not H.mats[name]) or nil
+					paintRow(btn, H.mats[name] == true)
+					updateMatLabel()
 				end)
+				paintRow(btn, H.mats[name] == true)
 			end
 		end
 	end
 
-	HSearch:GetPropertyChangedSignal("Text"):Connect(function()
-		buildList(HSearch.Text)
+	MatSearch:GetPropertyChangedSignal("Text"):Connect(function()
+		buildMats(MatSearch.Text)
 	end)
-	HSearch.FocusLost:Connect(function(enterPressed)
-		local t = string.match(HSearch.Text, "^%s*(.-)%s*$")
+	MatSearch.FocusLost:Connect(function(enterPressed)
+		local t = string.match(MatSearch.Text, "^%s*(.-)%s*$")
 		if enterPressed and t ~= "" then
 			local exact = t
 			for _, n in ipairs(materialNames()) do
@@ -3004,56 +3064,143 @@ do
 					exact = n
 				end
 			end
-			H.selected[exact] = true
-			HSearch.Text = ""
-			buildList("")
-			updateLabel()
+			H.mats[exact] = true
+			MatSearch.Text = ""
+			buildMats("")
+			updateMatLabel()
 		end
 	end)
-	HSelAll.MouseButton1Click:Connect(function()
+	MatSelAll.MouseButton1Click:Connect(function()
 		for _, n in ipairs(materialNames()) do
-			H.selected[n] = true
+			H.mats[n] = true
 		end
-		buildList(HSearch.Text)
-		updateLabel()
+		buildMats(MatSearch.Text)
+		updateMatLabel()
 	end)
-	HClrAll.MouseButton1Click:Connect(function()
-		H.selected = {}
-		buildList(HSearch.Text)
-		updateLabel()
+	MatClrAll.MouseButton1Click:Connect(function()
+		H.mats = {}
+		buildMats(MatSearch.Text)
+		updateMatLabel()
 	end)
 
-	-- Drops are parts parented directly to workspace, named after the material.
-	local function harvestParts()
-		local out = {}
-		for _, c in ipairs(workspace:GetChildren()) do
-			if H.selected[c.Name] then
-				if c:IsA("BasePart") then
-					out[#out + 1] = c
-				elseif c:IsA("Model") and c.PrimaryPart then
-					out[#out + 1] = c.PrimaryPart
+	-- ===== scanning =====
+	local function bushTargetPart(bush)
+		local prompt = bush:FindFirstChildWhichIsA("ProximityPrompt", true)
+		local click = bush:FindFirstChildWhichIsA("ClickDetector", true)
+		local base = bush:IsA("BasePart") and bush or bush:FindFirstChildWhichIsA("BasePart", true)
+		local part = nil
+		if prompt and prompt.Parent and prompt.Parent:IsA("BasePart") then
+			part = prompt.Parent
+		elseif click and click.Parent and click.Parent:IsA("BasePart") then
+			part = click.Parent
+		end
+		return part or base, prompt, click
+	end
+
+	local function scanTargets()
+		local out, debugLines = {}, {}
+		local root = workspace:FindFirstChild(BUSHES_NAME)
+		if root then
+			for zoneName in pairs(H.zones) do
+				local zone = root:FindFirstChild(zoneName)
+				if zone then
+					for _, bush in ipairs(zone:GetChildren()) do
+						local part = bushTargetPart(bush)
+						if part then
+							out[#out + 1] = { inst = bush, part = part, kind = "bush", label = zoneName .. "/" .. bush.Name }
+						end
+					end
+				end
+			end
+			if #debugLines == 0 then
+				local z = root:GetChildren()[1]
+				local b = z and z:GetChildren()[1]
+				if b then
+					local kids = {}
+					for i, c in ipairs(b:GetChildren()) do
+						if i > 10 then break end
+						kids[#kids + 1] = i .. ":" .. c.Name .. "(" .. c.ClassName .. ")"
+					end
+					debugLines[1] = "Sample " .. z.Name .. "/" .. b.Name .. " children: " .. table.concat(kids, ", ")
+				end
+			end
+		else
+			debugLines[1] = "workspace.Bushes not found"
+		end
+		if next(H.mats) then
+			for _, c in ipairs(workspace:GetChildren()) do
+				if H.mats[c.Name] then
+					local p = c:IsA("BasePart") and c or (c:IsA("Model") and c.PrimaryPart)
+					if p then
+						out[#out + 1] = { inst = c, part = p, kind = "drop", label = c.Name }
+					end
 				end
 			end
 		end
+		H.debug = debugLines[1] or ""
 		return out
 	end
 
-	local function touchDrop(part)
+	-- ===== harvesting =====
+	local function findPrompt(inst)
+		local p = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+		return p
+	end
+
+	local function harvestTarget(t)
 		local char = LocalPlayer.Character
 		local hrp = char and char:FindFirstChild("HumanoidRootPart")
-		if not hrp then
-			return false
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if not hrp or not hum then
+			return nil
+		end
+		flyUnderAndFacePart(t.part)
+		task.wait(0.08)
+		if t.kind == "drop" then
+			if typeof(firetouchinterest) == "function" then
+				firetouchinterest(hrp, t.part, 0)
+				task.wait(0.05)
+				firetouchinterest(hrp, t.part, 1)
+				return "touch"
+			end
+			hrp.CFrame = CFrame.new(t.part.Position)
+			return "walk"
+		end
+		local prompt = findPrompt(t.inst)
+		if prompt and typeof(fireproximityprompt) == "function" then
+			fireproximityprompt(prompt)
+			return "prompt"
+		end
+		local click = t.inst:FindFirstChildWhichIsA("ClickDetector", true)
+		if click and typeof(fireclickdetector) == "function" then
+			fireclickdetector(click)
+			return "click"
 		end
 		if typeof(firetouchinterest) == "function" then
-			flyUnderAndFacePart(part)
-			task.wait(0.05)
-			firetouchinterest(hrp, part, 0)
-			task.wait(0.05)
-			firetouchinterest(hrp, part, 1)
-		else
-			hrp.CFrame = CFrame.new(part.Position)
+			for _, p in ipairs(t.inst:GetDescendants()) do
+				if p:IsA("BasePart") then
+					firetouchinterest(hrp, p, 0)
+					task.wait(0.03)
+					firetouchinterest(hrp, p, 1)
+					return "touch"
+				end
+			end
 		end
-		return true
+		local tool = char:FindFirstChildOfClass("Tool")
+		if not tool then
+			local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+			local spare = bp and bp:FindFirstChildOfClass("Tool")
+			if spare then
+				hum:EquipTool(spare)
+				task.wait(0.2)
+				tool = char:FindFirstChildOfClass("Tool")
+			end
+		end
+		if tool then
+			tool:Activate()
+			return "tool"
+		end
+		return nil
 	end
 
 	local function harvestStep()
@@ -3066,28 +3213,33 @@ do
 		hrp.Anchored = true
 		local now = os.clock()
 		local best, bestD
-		for _, part in ipairs(H.parts) do
-			if part.Parent and (H.done[part] or 0) < now then
-				local d = (part.Position - hrp.Position).Magnitude
-				if not bestD or d < bestD then
-					best, bestD = part, d
+		for _, t in ipairs(H.targets) do
+			if t.part.Parent and t.inst.Parent and (H.done[t.inst] or 0) < now then
+				local d = (t.part.Position - hrp.Position).Magnitude
+				-- drops first (they despawn), then bushes by distance
+				local score = (t.kind == "drop") and (d - 1000) or d
+				if not bestD or score < bestD then
+					best, bestD = t, score
 				end
 			end
 		end
 		if not best then
-			H.status = (#H.parts == 0) and "No drops in the world for selected materials" or "Nothing left, holding still"
+			H.status = (#H.targets == 0) and "No bushes/drops selected or found" or "Nothing left, holding still"
 			if H.lastCF then
 				hrp.CFrame = H.lastCF
 			end
 			return
 		end
-		local name = best.Name
-		touchDrop(best)
+		local how = harvestTarget(best)
 		task.wait(HARVEST_HOLD_AFTER)
-		H.done[best] = os.clock() + HARVEST_COOLDOWN
-		H.collected = H.collected + 1
+		H.done[best.inst] = os.clock() + HARVEST_COOLDOWN
 		H.lastCF = hrp.CFrame
-		H.status = "Touched " .. name .. "  total " .. H.collected
+		if how then
+			H.collected = H.collected + 1
+			H.status = "Harvested " .. best.label .. " (" .. how .. ")  total " .. H.collected
+		else
+			H.status = "No prompt/click/tool for " .. best.label
+		end
 	end
 
 	HarvestBtn.MouseButton1Click:Connect(function()
@@ -3116,9 +3268,9 @@ do
 	task.spawn(function()
 		while true do
 			if H.on then
-				local ok, res = pcall(harvestParts)
+				local ok, res = pcall(scanTargets)
 				if ok then
-					H.parts = res
+					H.targets = res
 				end
 			end
 			task.wait(HARVEST_SCAN)
@@ -3140,15 +3292,15 @@ do
 
 	task.spawn(function()
 		while true do
-			HarvestStatus.Text = "Status: " .. (H.on and H.status or "Idle")
-				.. "  |  Materials listed: " .. #materialNames()
-				.. "  |  Drops in world: " .. #H.parts
+			HarvestStatus.Text = "Status: " .. (H.on and H.status or "Idle") .. "  |  Targets: " .. #H.targets
+			DebugLabel.Text = H.debug
 			task.wait(0.5)
 		end
 	end)
 
-	buildList("")
-	updateLabel()
+	buildZones()
+	buildMats("")
+	updateMatLabel()
 end
 
 -- // AUTO PARRY (2-Layer: AttackWarning remote + animation pre-block)
