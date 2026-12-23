@@ -2736,6 +2736,272 @@ print("[Pilgrammed] Aurora UI ready!")
 setDockOpen(true)
 
 print("[Pilgrammed] UI elements created!")
+-- ================================================================
+-- // AUTO HARVEST  (Luan Reed, flowers, etc.)
+-- Teleports UNDER each target, noclips, holds still, collects, then holds
+-- position when nothing is left (no drifting out of the map).
+-- Collect method: ProximityPrompt if the node has one (fireproximityprompt),
+-- otherwise activates an equipped/backpack tool.
+-- ================================================================
+do
+	local CollectionService = game:GetService("CollectionService")
+	local HARVEST_PATTERNS = { "reed", "flower", "lotus", "herb", "luan" }
+	local HARVEST_BELOW = Vector3.new(0, -3, 0)
+	local HARVEST_COOLDOWN = 5      -- seconds before a node is retried
+	local HARVEST_HOLD_AFTER = 0.6  -- wait after collecting so the node can vanish
+	local HARVEST_TICK = 0.2
+	local HARVEST_SCAN = 1
+
+	local H = {
+		on = false,
+		cache = {},
+		done = {},
+		lastCF = nil,
+		collected = 0,
+		status = "Idle",
+		noclipConn = nil,
+		noclipCache = {},
+		noclipTime = 0,
+	}
+
+	local function harvestMatch(name)
+		local n = string.lower(name)
+		for _, p in ipairs(HARVEST_PATTERNS) do
+			if string.find(n, p, 1, true) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function scanHarvest()
+		local out, seen = {}, {}
+		local function add(d)
+			if d:IsA("BasePart") and harvestMatch(d.Name) and not seen[d] then
+				seen[d] = true
+				out[#out + 1] = d
+			end
+		end
+		local oresFolder = workspace:FindFirstChild("Ores")
+		if oresFolder then
+			for _, d in ipairs(oresFolder:GetDescendants()) do
+				add(d)
+			end
+		end
+		for _, d in ipairs(CollectionService:GetTagged("Ore")) do
+			if d:IsA("BasePart") then
+				add(d)
+			elseif d:IsA("Model") then
+				for _, c in ipairs(d:GetDescendants()) do
+					add(c)
+				end
+			end
+		end
+		return out
+	end
+
+	local function harvestChar()
+		local char = LocalPlayer.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hrp and hum and hum.Health > 0 then
+			return char, hrp, hum
+		end
+		return nil
+	end
+
+	local function pinTo(cf)
+		local _, hrp = harvestChar()
+		if not hrp then
+			return
+		end
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+		hrp.CFrame = cf
+		H.lastCF = cf
+	end
+
+	local function startHarvestNoclip()
+		if H.noclipConn then
+			return
+		end
+		H.noclipConn = RunService.Stepped:Connect(function()
+			local now = os.clock()
+			if now - H.noclipTime > 0.5 then
+				H.noclipTime = now
+				H.noclipCache = {}
+				local char = LocalPlayer.Character
+				if char then
+					for _, p in ipairs(char:GetDescendants()) do
+						if p:IsA("BasePart") then
+							H.noclipCache[#H.noclipCache + 1] = p
+						end
+					end
+				end
+			end
+			for _, p in ipairs(H.noclipCache) do
+				p.CanCollide = false
+			end
+		end)
+	end
+
+	local function stopHarvestNoclip()
+		if H.noclipConn then
+			H.noclipConn:Disconnect()
+			H.noclipConn = nil
+		end
+		local char, hrp, hum = harvestChar()
+		if hrp then
+			hrp.Anchored = false
+		end
+		if hum then
+			hum.PlatformStand = false
+		end
+		if char then
+			for _, p in ipairs(char:GetDescendants()) do
+				if p:IsA("BasePart") then
+					p.CanCollide = true
+				end
+			end
+		end
+	end
+
+	local function findPrompt(part)
+		local p = part:FindFirstChildWhichIsA("ProximityPrompt", true)
+		if p then
+			return p
+		end
+		local m = part:FindFirstAncestorOfClass("Model")
+		return m and m:FindFirstChildWhichIsA("ProximityPrompt", true) or nil
+	end
+
+	local function collectNode(part)
+		local prompt = findPrompt(part)
+		if prompt and typeof(fireproximityprompt) == "function" then
+			fireproximityprompt(prompt)
+			return "prompt"
+		end
+		local char, _, hum = harvestChar()
+		if not char then
+			return nil
+		end
+		local tool = char:FindFirstChildOfClass("Tool")
+		if not tool then
+			local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+			local spare = bp and bp:FindFirstChildOfClass("Tool")
+			if spare and hum then
+				hum:EquipTool(spare)
+				task.wait(0.2)
+				tool = char:FindFirstChildOfClass("Tool")
+			end
+		end
+		if tool then
+			tool:Activate()
+			return "tool"
+		end
+		return nil
+	end
+
+	local function harvestStep()
+		local _, hrp = harvestChar()
+		if not hrp then
+			return
+		end
+		hrp.Anchored = true
+		local now = os.clock()
+		local best, bestD
+		for _, part in ipairs(H.cache) do
+			if part.Parent and (H.done[part] or 0) < now then
+				local d = (part.Position - hrp.Position).Magnitude
+				if not bestD or d < bestD then
+					best, bestD = part, d
+				end
+			end
+		end
+		if not best then
+			H.status = "Waiting: no targets left (holding still)"
+			if H.lastCF then
+				pinTo(H.lastCF)
+			end
+			return
+		end
+		local cf = CFrame.lookAt(best.Position + HARVEST_BELOW, best.Position)
+		pinTo(cf)
+		task.wait(0.1)
+		local how = collectNode(best)
+		task.wait(HARVEST_HOLD_AFTER)
+		H.done[best] = os.clock() + HARVEST_COOLDOWN
+		if how then
+			H.collected = H.collected + 1
+			H.status = "Collected " .. best.Name .. " (" .. how .. ")  total " .. H.collected
+		else
+			H.status = "No prompt or tool for " .. best.Name
+		end
+		pinTo(cf)
+	end
+
+	-- ===== UI (inside AutoFarm page) =====
+	local harvestCard = card(AutoFarmPage, 50, "Auto Harvest")
+	local HarvestBtn = actionButton(harvestCard, 1, "Auto Harvest: OFF")
+	local HarvestStatus = statusLabel(harvestCard, 2, "Status: Idle")
+	caption(harvestCard, 3, "Targets names containing: reed, flower, lotus, herb, luan. Teleports under each one, stays still when none are left.")
+
+	HarvestBtn.MouseButton1Click:Connect(function()
+		H.on = not H.on
+		if H.on then
+			HarvestBtn.Text = "Auto Harvest: ON"
+			HarvestBtn.BackgroundColor3 = Theme.Accent
+			HarvestBtn.TextColor3 = Theme.AccentText
+			H.lastCF = nil
+			local _, hrp = harvestChar()
+			if hrp then
+				H.lastCF = hrp.CFrame
+			end
+			startHarvestNoclip()
+		else
+			HarvestBtn.Text = "Auto Harvest: OFF"
+			HarvestBtn.BackgroundColor3 = Theme.Elevated
+			HarvestBtn.TextColor3 = Theme.Text
+			stopHarvestNoclip()
+		end
+	end)
+
+	-- scan list
+	task.spawn(function()
+		while true do
+			if H.on then
+				local ok, res = pcall(scanHarvest)
+				if ok then
+					H.cache = res
+				end
+			end
+			task.wait(HARVEST_SCAN)
+		end
+	end)
+
+	-- main collect loop
+	task.spawn(function()
+		while true do
+			if H.on then
+				local ok, err = pcall(harvestStep)
+				if not ok then
+					H.status = "Error: " .. tostring(err)
+					warn("[Pilgrammed Harvest] " .. tostring(err))
+				end
+			end
+			task.wait(HARVEST_TICK)
+		end
+	end)
+
+	-- status label
+	task.spawn(function()
+		while true do
+			HarvestStatus.Text = "Status: " .. (H.on and H.status or "Idle") .. "  |  Targets: " .. #H.cache
+			task.wait(0.5)
+		end
+	end)
+end
+
 local ok, err = pcall(function()
 
 local Character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
