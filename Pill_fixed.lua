@@ -2892,98 +2892,298 @@ end
 
 -- ================================================================
 -- // AUTO HARVEST
--- Structure (from the game):
---   workspace.Bushes.<Place>.<Zone "1"/"2"/...>.<Material item>
---   e.g. workspace.Bushes.Forest["1"]["Blue Berry"]
---        workspace.Bushes.IronMarsh["1"]:GetChildren()[6]  (Luan Reed)
--- Pick places and materials, then the script teleports under each one,
--- harvests it (prompt / click / touch / tool), and holds still when nothing is left.
+-- Structure: workspace.Bushes.<Place>.<Zone>.<Item>   e.g. workspace.Bushes.Forest["7"]["Blue Berry"]
+-- The list shows ITEM NAMES only. Every place and zone is searched automatically, so new places,
+-- zones and items appear after Refresh with no code change.
+-- Each pick: walk to every bush with that name, interact (prompt / click / touch / tool swings),
+-- check that it really changed, then walk onto the dropped items so they go into your bag.
 -- ================================================================
 do
-	local HARVEST_COOLDOWN = 8
-	local HARVEST_HOLD_AFTER = 0.35
+	local HARVEST_RETRY = 1.5      -- seconds before retrying a bush that did not react
+	local HARVEST_MAX_TRIES = 4    -- attempts before a stubborn bush is skipped
+	local HARVEST_SKIP = 45        -- seconds a stubborn bush stays skipped
 	local HARVEST_TICK = 0.15
 	local HARVEST_SCAN = 0.75
+	local PICKUP_RANGE = 120       -- studs; dropped items farther away are ignored
 
 	local H = {
 		on = false,
-		places = {},     -- place name -> true
-		mats = {},       -- material name -> true
-		targets = {},    -- { inst, part, label, place }
-		done = {},
+		mats = {},                                                 -- item name -> true (selected)
+		names = {},                                                -- every item name found under Bushes
+		counts = {},                                               -- item name -> bushes of that name right now
+		targets = {},                                              -- { inst, part, name, label }
+		state = setmetatable({}, { __mode = "k" }),                -- bush -> { tries, nextAt, skipUntil }
+		dropTries = setmetatable({}, { __mode = "k" }),            -- dropped part -> pickup attempts
 		lastCF = nil,
-		collected = 0,
+		broken = 0,
+		collected = 0,                                             -- items that really reached your bag
 		status = "Idle",
-		counts = "",
 	}
 
+	-- ===== scanning (any place / zone / item under workspace.Bushes) =====
 	local function bushesRoot()
 		return workspace:FindFirstChild("Bushes")
 	end
 
-	local function placeNames()
-		local out = {}
-		local root = bushesRoot()
-		if root then
-			for _, p in ipairs(root:GetChildren()) do
-				out[#out + 1] = p.Name
-			end
-		end
-		table.sort(out)
-		return out
+	local function partOf(inst)
+		if inst:IsA("BasePart") then return inst end
+		if inst:IsA("Model") and inst.PrimaryPart then return inst.PrimaryPart end
+		return inst:FindFirstChildWhichIsA("BasePart", true)
 	end
 
-	-- every material name that exists at place > zone > item
-	local function materialNames()
-		local set, out = {}, {}
+	-- calls fn(item, part, placeName, zoneName) for every item (depth 3: place > zone > item)
+	local function eachItem(fn)
 		local root = bushesRoot()
-		if root then
-			for _, place in ipairs(root:GetChildren()) do
-				for _, zone in ipairs(place:GetChildren()) do
-					for _, item in ipairs(zone:GetChildren()) do
-						if not set[item.Name] then
-							set[item.Name] = true
-							out[#out + 1] = item.Name
-						end
-					end
+		if not root then return end
+		local function visit(node, placeName, zoneName, depth)
+			for _, child in ipairs(node:GetChildren()) do
+				local part = partOf(child)
+				if depth >= 3 and part then
+					fn(child, part, placeName, zoneName)
+				elseif depth < 8 then
+					visit(child, placeName, depth == 2 and child.Name or zoneName, depth + 1)
 				end
 			end
 		end
+		for _, place in ipairs(root:GetChildren()) do
+			visit(place, place.Name, "", 2)
+		end
+	end
+
+	local function scanNames()
+		local set, out = {}, {}
+		eachItem(function(item)
+			if not set[item.Name] then
+				set[item.Name] = true
+				out[#out + 1] = item.Name
+			end
+		end)
 		table.sort(out)
 		return out
 	end
 
-	local function selectedNames(set)
-		local names = {}
-		for n in pairs(set) do
-			names[#names + 1] = n
-		end
-		table.sort(names)
-		return names
+	local function scanTargets()
+		local out, counts = {}, {}
+		eachItem(function(item, part, placeName, zoneName)
+			if H.mats[item.Name] then
+				counts[item.Name] = (counts[item.Name] or 0) + 1
+				out[#out + 1] = { inst = item, part = part, name = item.Name, label = placeName .. " / " .. zoneName }
+			end
+		end)
+		H.counts = counts
+		return out
 	end
 
+	-- ===== character + bag helpers =====
+	local function getHRP()
+		local char = LocalPlayer.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hrp and hum and hum.Health > 0 then return hrp, hum, char end
+		return nil
+	end
+
+	local function standAt(pos)
+		local hrp = getHRP()
+		if not hrp then return nil end
+		hrp.Anchored = true
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+		hrp.CFrame = CFrame.lookAt(pos, pos + Vector3.new(0, 0, -1))
+		return hrp
+	end
+
+	local function holdStill()
+		local hrp = getHRP()
+		if hrp and H.lastCF then
+			hrp.Anchored = true
+			hrp.CFrame = H.lastCF
+		end
+	end
+
+	local function bagCount(name)
+		local mats = LocalPlayer:FindFirstChild("Materials")
+		local v = mats and mats:FindFirstChild(name)
+		return (v and tonumber(v.Value)) or 0
+	end
+
+	-- what the bush looks like right now (used to detect a real change)
+	local function signature(inst)
+		local attrs = {}
+		for k, v in pairs(inst:GetAttributes()) do attrs[#attrs + 1] = k .. "=" .. tostring(v) end
+		table.sort(attrs)
+		return (inst.Parent and "in" or "out") .. "|" .. #inst:GetDescendants() .. "|" .. table.concat(attrs, ",")
+	end
+
+	-- ===== breaking / interacting with one bush =====
+	local function tryBreak(t)
+		local item = t.inst
+		local hrp, hum, char = getHRP()
+		if not hrp then return nil end
+		hrp = standAt(t.part.Position)
+		task.wait(0.1)
+
+		local used = {}
+
+		local prompt = item:FindFirstChildWhichIsA("ProximityPrompt", true)
+		if prompt and typeof(fireproximityprompt) == "function" then
+			pcall(fireproximityprompt, prompt)
+			table.insert(used, "prompt")
+		end
+
+		local click = item:FindFirstChildWhichIsA("ClickDetector", true)
+		if click and typeof(fireclickdetector) == "function" then
+			pcall(fireclickdetector, click)
+			table.insert(used, "click")
+		end
+
+		if typeof(firetouchinterest) == "function" and hrp then
+			local parts = {}
+			if item:IsA("BasePart") then table.insert(parts, item) end
+			for _, d in ipairs(item:GetDescendants()) do
+				if #parts >= 8 then break end
+				if d:IsA("BasePart") then table.insert(parts, d) end
+			end
+			for _, p in ipairs(parts) do
+				pcall(firetouchinterest, hrp, p, 0)
+				task.wait(0.03)
+				pcall(firetouchinterest, hrp, p, 1)
+			end
+			if #parts > 0 then table.insert(used, "touch") end
+		end
+
+		-- swing the tool you hold, or equip one from the backpack
+		local tool = char and char:FindFirstChildOfClass("Tool")
+		if not tool and char then
+			local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+			local spare = bp and bp:FindFirstChildOfClass("Tool")
+			if spare and hum then
+				pcall(function() hum:EquipTool(spare) end)
+				task.wait(0.25)
+				tool = char:FindFirstChildOfClass("Tool")
+			end
+		end
+		if tool then
+			for _ = 1, 3 do
+				standAt(t.part.Position)
+				pcall(function() tool:Activate() end)
+				task.wait(0.25)
+				if not t.part.Parent then break end
+			end
+			table.insert(used, "tool")
+		end
+
+		if #used == 0 then return nil end
+		return table.concat(used, "+")
+	end
+
+	-- ===== picking up dropped materials (they only enter your bag when your character touches them) =====
+	local function dropsNearby()
+		local hrp = getHRP()
+		if not hrp then return {} end
+		local out = {}
+		for _, child in ipairs(workspace:GetChildren()) do
+			if child:IsA("BasePart") and child.CanQuery and H.mats[child.Name] then
+				local d = (child.Position - hrp.Position).Magnitude
+				if d <= PICKUP_RANGE and (H.dropTries[child] or 0) < 2 then
+					table.insert(out, { part = child, d = d })
+				end
+			end
+		end
+		table.sort(out, function(a, b) return a.d < b.d end)
+		return out
+	end
+
+	local function collectDrops()
+		local got = 0
+		for _, e in ipairs(dropsNearby()) do
+			if not H.on then break end
+			local part = e.part
+			if part.Parent == workspace then
+				local name = part.Name
+				local before = bagCount(name)
+				H.dropTries[part] = (H.dropTries[part] or 0) + 1
+				standAt(part.Position)
+				task.wait(0.5)
+				local gain = bagCount(name) - before
+				if gain > 0 then
+					H.collected = H.collected + gain
+					got = got + 1
+				end
+			end
+		end
+		if got > 0 then H.status = "Picked up " .. got .. " drop(s)" end
+		return got
+	end
+
+	-- ===== one step of the harvest loop =====
+	local function harvestStep()
+		local hrp = getHRP()
+		if not hrp then return end
+
+		-- 1) pick up anything already on the ground (this is what fills your bag)
+		if collectDrops() > 0 then return end
+
+		-- 2) nearest bush that is ready
+		local now = os.clock()
+		local best, bestD
+		for _, t in ipairs(H.targets) do
+			local st = H.state[t.inst]
+			local ready = (not st) or (st.nextAt <= now and st.skipUntil <= now)
+			if ready and t.part.Parent and t.inst.Parent then
+				local d = (t.part.Position - hrp.Position).Magnitude
+				if not bestD or d < bestD then best, bestD = t, d end
+			end
+		end
+
+		if not best then
+			holdStill()
+			H.status = (#H.targets == 0) and "No bush matches your selection (press Refresh)" or "Waiting for bushes to respawn"
+			return
+		end
+
+		local st = H.state[best.inst] or { tries = 0, nextAt = 0, skipUntil = 0 }
+		H.state[best.inst] = st
+		local sig = signature(best.inst)
+		local bagBefore = bagCount(best.name)
+
+		local how = tryBreak(best)
+		task.wait(0.8)
+
+		local h2 = getHRP()
+		if h2 then H.lastCF = h2.CFrame end
+
+		local gain = bagCount(best.name) - bagBefore
+		if gain > 0 then H.collected = H.collected + gain end
+		local changed = (not best.inst:IsDescendantOf(game)) or signature(best.inst) ~= sig
+
+		if not how then
+			st.skipUntil = os.clock() + HARVEST_SKIP
+			H.status = "No prompt, click, touch or tool for " .. best.name .. " (skipped)"
+		elseif changed or gain > 0 then
+			H.state[best.inst] = nil
+			H.broken = H.broken + 1
+			H.status = "Broke " .. best.name .. " via " .. how
+		else
+			st.tries = st.tries + 1
+			if st.tries >= HARVEST_MAX_TRIES then
+				st.tries = 0
+				st.skipUntil = os.clock() + HARVEST_SKIP
+				H.status = best.name .. " did not react to " .. how .. ", skipped for " .. HARVEST_SKIP .. "s"
+			else
+				st.nextAt = os.clock() + HARVEST_RETRY
+				H.status = best.name .. " no change yet (" .. how .. "), try " .. st.tries .. "/" .. HARVEST_MAX_TRIES
+			end
+		end
+	end
+
+	-- ===== UI (item names only, one list) =====
 	local harvestCard = card(AutoFarmPage, 50, "Auto Harvest")
 	local HarvestBtn = actionButton(harvestCard, 1, "Auto Harvest: OFF")
-	local RefreshBtn = actionButton(harvestCard, 2, "Refresh lists")
-	local PlaceLabel = statusLabel(harvestCard, 3, "Places (workspace.Bushes):")
-	local PlaceScroll = Instance.new("ScrollingFrame")
-	PlaceScroll.Size = UDim2.new(1, 0, 0, 96)
-	PlaceScroll.BackgroundColor3 = Theme.Surface
-	PlaceScroll.BorderSizePixel = 0
-	PlaceScroll.ScrollBarThickness = 4
-	PlaceScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-	PlaceScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-	PlaceScroll.LayoutOrder = 4
-	PlaceScroll.Parent = harvestCard
-	corner(PlaceScroll, 10)
-	local pl = Instance.new("UIListLayout")
-	pl.Padding = UDim.new(0, 4)
-	pl.SortOrder = Enum.SortOrder.LayoutOrder
-	pl.Parent = PlaceScroll
-
-	local MatSearch, MatSelAll, MatClrAll, MatScroll, MatSelLabel = searchSection(harvestCard, 5, "Type material name or search...")
-	local HarvestStatus = statusLabel(harvestCard, 6, "Status: Idle")
-	local CountLabel = caption(harvestCard, 7, "")
+	local RefreshBtn = actionButton(harvestCard, 2, "Refresh list")
+	local MatSearch, MatSelAll, MatClrAll, MatScroll, MatSelLabel = searchSection(harvestCard, 3, "Type an item name or search...")
+	local CountLabel = caption(harvestCard, 4, "")
+	local HarvestStatus = statusLabel(harvestCard, 5, "Status: Idle")
 
 	local function paintRow(btn, on)
 		if on then
@@ -2995,7 +3195,7 @@ do
 		end
 	end
 
-	local function rowButton(parent, text, onClick)
+	local function rowButton(parent, text, order)
 		local btn = Instance.new("TextButton")
 		btn.Size = UDim2.new(1, -4, 0, 26)
 		btn.BorderSizePixel = 0
@@ -3004,238 +3204,93 @@ do
 		btn.TextSize = 12
 		btn.TextXAlignment = Enum.TextXAlignment.Left
 		btn.AutoButtonColor = false
+		btn.LayoutOrder = order
 		btn.Parent = parent
 		local bc = Instance.new("UICorner")
 		bc.CornerRadius = UDim.new(0, 6)
 		bc.Parent = btn
-		btn.MouseButton1Click:Connect(onClick)
 		return btn
 	end
 
-	local function updateMatLabel()
-		local names = selectedNames(H.mats)
+	local function selectedNames()
+		local names = {}
+		for n in pairs(H.mats) do names[#names + 1] = n end
+		table.sort(names)
+		return names
+	end
+
+	local function updateSelLabel()
+		local names = selectedNames()
 		if #names == 0 then
-			MatSelLabel.Text = "Materials selected: None"
+			MatSelLabel.Text = "Selected: None"
 			MatSelLabel.TextColor3 = Color3.fromRGB(255, 120, 120)
 		elseif #names <= 3 then
-			MatSelLabel.Text = "Materials selected: " .. table.concat(names, ", ")
+			MatSelLabel.Text = "Selected: " .. table.concat(names, ", ")
 			MatSelLabel.TextColor3 = Color3.fromRGB(100, 200, 130)
 		else
-			MatSelLabel.Text = "Materials selected: " .. #names
+			MatSelLabel.Text = "Selected: " .. #names .. " items"
 			MatSelLabel.TextColor3 = Color3.fromRGB(100, 200, 130)
 		end
 	end
 
-	local buildPlaces
-	buildPlaces = function()
-		for _, child in ipairs(PlaceScroll:GetChildren()) do
-			if child:IsA("TextButton") then
-				child:Destroy()
-			end
-		end
-		for _, name in ipairs(placeNames()) do
-			local btn
-			btn = rowButton(PlaceScroll, name, function()
-				H.places[name] = (not H.places[name]) or nil
-				paintRow(btn, H.places[name] == true)
-			end)
-			paintRow(btn, H.places[name] == true)
-		end
-	end
-
-	local buildMats
-	buildMats = function(filter)
+	local function buildItems(filter)
 		for _, child in ipairs(MatScroll:GetChildren()) do
-			if child:IsA("TextButton") then
-				child:Destroy()
-			end
+			if child:IsA("TextButton") then child:Destroy() end
 		end
 		local f = filter and string.lower(filter) or ""
-		for _, name in ipairs(materialNames()) do
+		local order = 0
+		for _, name in ipairs(H.names) do
 			if f == "" or string.find(string.lower(name), f, 1, true) then
-				local btn
-				btn = rowButton(MatScroll, name, function()
+				order = order + 1
+				local btn = rowButton(MatScroll, name, order)
+				paintRow(btn, H.mats[name] == true)
+				btn.MouseButton1Click:Connect(function()
 					H.mats[name] = (not H.mats[name]) or nil
 					paintRow(btn, H.mats[name] == true)
-					updateMatLabel()
+					updateSelLabel()
 				end)
-				paintRow(btn, H.mats[name] == true)
 			end
 		end
 	end
 
+	local function refreshLists()
+		H.names = scanNames()
+		buildItems(MatSearch.Text)
+		updateSelLabel()
+	end
+	RefreshBtn.MouseButton1Click:Connect(refreshLists)
+
 	MatSearch:GetPropertyChangedSignal("Text"):Connect(function()
-		buildMats(MatSearch.Text)
+		buildItems(MatSearch.Text)
 	end)
 	MatSearch.FocusLost:Connect(function(enterPressed)
 		local t = string.match(MatSearch.Text, "^%s*(.-)%s*$")
 		if enterPressed and t ~= "" then
-			local exact = t
-			for _, n in ipairs(materialNames()) do
-				if string.lower(n) == string.lower(t) then
-					exact = n
-				end
+			local exact = nil
+			for _, n in ipairs(H.names) do
+				if string.lower(n) == string.lower(t) then exact = n end
 			end
-			H.mats[exact] = true
+			if exact then
+				H.mats[exact] = true
+				H.status = "Selected " .. exact
+			else
+				H.status = "No item named " .. t .. " (press Refresh)"
+			end
 			MatSearch.Text = ""
-			buildMats("")
-			updateMatLabel()
+			buildItems("")
+			updateSelLabel()
 		end
 	end)
 	MatSelAll.MouseButton1Click:Connect(function()
-		for _, n in ipairs(materialNames()) do
-			H.mats[n] = true
-		end
-		buildMats(MatSearch.Text)
-		updateMatLabel()
+		for _, n in ipairs(H.names) do H.mats[n] = true end
+		buildItems(MatSearch.Text)
+		updateSelLabel()
 	end)
 	MatClrAll.MouseButton1Click:Connect(function()
 		H.mats = {}
-		buildMats(MatSearch.Text)
-		updateMatLabel()
+		buildItems(MatSearch.Text)
+		updateSelLabel()
 	end)
-
-	local function refreshLists()
-		buildPlaces()
-		buildMats(MatSearch.Text)
-		updateMatLabel()
-	end
-	RefreshBtn.MouseButton1Click:Connect(refreshLists)
-
-	-- ===== scanning =====
-	local function partOf(inst)
-		if inst:IsA("BasePart") then
-			return inst
-		end
-		if inst:IsA("Model") then
-			return inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart", true)
-		end
-		return inst:FindFirstChildWhichIsA("BasePart", true)
-	end
-
-	local function scanTargets()
-		local out, perPlace = {}, {}
-		local root = bushesRoot()
-		if not root then
-			H.counts = "workspace.Bushes not found"
-			return out
-		end
-		for placeName in pairs(H.places) do
-			local place = root:FindFirstChild(placeName)
-			local n = 0
-			if place then
-				for _, zone in ipairs(place:GetChildren()) do
-					for _, item in ipairs(zone:GetChildren()) do
-						if H.mats[item.Name] then
-							local part = partOf(item)
-							if part then
-								out[#out + 1] = {
-									inst = item,
-									part = part,
-									place = placeName,
-									label = placeName .. "/" .. zone.Name .. "/" .. item.Name,
-								}
-								n = n + 1
-							end
-						end
-					end
-				end
-			end
-			perPlace[#perPlace + 1] = placeName .. ": " .. n
-		end
-		table.sort(perPlace)
-		H.counts = (#perPlace > 0) and table.concat(perPlace, "   ") or "Select a place"
-		return out
-	end
-
-	-- ===== harvesting =====
-	local function harvestTarget(t)
-		local char = LocalPlayer.Character
-		local hrp = char and char:FindFirstChild("HumanoidRootPart")
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		if not hrp or not hum then
-			return nil
-		end
-		flyUnderAndFacePart(t.part)
-		task.wait(0.08)
-
-		local prompt = t.inst:FindFirstChildWhichIsA("ProximityPrompt", true)
-		if prompt and typeof(fireproximityprompt) == "function" then
-			fireproximityprompt(prompt)
-			return "prompt"
-		end
-		local click = t.inst:FindFirstChildWhichIsA("ClickDetector", true)
-		if click and typeof(fireclickdetector) == "function" then
-			fireclickdetector(click)
-			return "click"
-		end
-		if typeof(firetouchinterest) == "function" then
-			for _, p in ipairs(t.inst:GetDescendants()) do
-				if p:IsA("BasePart") then
-					firetouchinterest(hrp, p, 0)
-					task.wait(0.03)
-					firetouchinterest(hrp, p, 1)
-					return "touch"
-				end
-			end
-		end
-		local tool = char:FindFirstChildOfClass("Tool")
-		if not tool then
-			local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
-			local spare = bp and bp:FindFirstChildOfClass("Tool")
-			if spare then
-				hum:EquipTool(spare)
-				task.wait(0.2)
-				tool = char:FindFirstChildOfClass("Tool")
-			end
-		end
-		if tool then
-			tool:Activate()
-			return "tool"
-		end
-		return nil
-	end
-
-	local function harvestStep()
-		local char = LocalPlayer.Character
-		local hrp = char and char:FindFirstChild("HumanoidRootPart")
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		if not hrp or not hum or hum.Health <= 0 then
-			return
-		end
-		hrp.Anchored = true
-		local now = os.clock()
-		local best, bestD
-		for _, t in ipairs(H.targets) do
-			if t.part.Parent and t.inst.Parent and (H.done[t.inst] or 0) < now then
-				local d = (t.part.Position - hrp.Position).Magnitude
-				if not bestD or d < bestD then
-					best, bestD = t, d
-				end
-			end
-		end
-		if not best then
-			if #H.targets == 0 then
-				H.status = "Nothing matches your place + material selection"
-			else
-				H.status = "Nothing left, holding still"
-			end
-			if H.lastCF then
-				hrp.CFrame = H.lastCF
-			end
-			return
-		end
-		local how = harvestTarget(best)
-		task.wait(HARVEST_HOLD_AFTER)
-		H.done[best.inst] = os.clock() + HARVEST_COOLDOWN
-		H.lastCF = hrp.CFrame
-		if how then
-			H.collected = H.collected + 1
-			H.status = "Harvested " .. best.label .. " (" .. how .. ")  total " .. H.collected
-		else
-			H.status = "No prompt, click, touch or tool for " .. best.label
-		end
-	end
 
 	HarvestBtn.MouseButton1Click:Connect(function()
 		H.on = not H.on
@@ -3244,35 +3299,31 @@ do
 			HarvestBtn.Text = "Auto Harvest: ON"
 			HarvestBtn.BackgroundColor3 = Theme.Accent
 			HarvestBtn.TextColor3 = Theme.AccentText
-			local char = LocalPlayer.Character
-			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+			local hrp = getHRP()
 			H.lastCF = hrp and hrp.CFrame or nil
+			H.state = setmetatable({}, { __mode = "k" })
 			startNoclip()
 		else
 			HarvestBtn.Text = "Auto Harvest: OFF"
 			HarvestBtn.BackgroundColor3 = Theme.Elevated
 			HarvestBtn.TextColor3 = Theme.Text
 			stopNoclip()
-			local char = LocalPlayer.Character
-			local hrp = char and char:FindFirstChild("HumanoidRootPart")
-			if hrp then
-				hrp.Anchored = false
-			end
+			local hrp = getHRP()
+			if hrp then hrp.Anchored = false end
+			H.status = "Idle"
 		end
 	end)
 
+	-- keeps the target list fresh (always, so the counts in the card are live)
 	task.spawn(function()
 		while true do
-			if H.on then
-				local ok, res = pcall(scanTargets)
-				if ok then
-					H.targets = res
-				end
-			end
+			local ok, res = pcall(scanTargets)
+			if ok then H.targets = res end
 			task.wait(HARVEST_SCAN)
 		end
 	end)
 
+	-- the harvest loop
 	task.spawn(function()
 		while true do
 			if H.on then
@@ -3286,10 +3337,16 @@ do
 		end
 	end)
 
+	-- status + counts
 	task.spawn(function()
 		while true do
-			HarvestStatus.Text = "Status: " .. (H.on and H.status or "Idle") .. "  |  Targets: " .. #H.targets
-			CountLabel.Text = H.counts
+			local parts = {}
+			for _, n in ipairs(selectedNames()) do
+				parts[#parts + 1] = n .. " " .. (H.counts[n] or 0)
+			end
+			CountLabel.Text = (#parts > 0) and ("Bushes found: " .. table.concat(parts, "  |  ")) or "Select items above"
+			HarvestStatus.Text = "Status: " .. (H.on and H.status or "Idle")
+				.. "\nBroken: " .. H.broken .. "   Collected: " .. H.collected
 			task.wait(0.5)
 		end
 	end)
