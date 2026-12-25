@@ -3098,24 +3098,23 @@ do
 		local done, how = false, "no prompt near bush"
 
 		local ok, err = pcall(function()
-			-- the button only appears when the bush is on screen
+			-- keep the bush in view so the prompt remains usable
 			cam.CameraType = Enum.CameraType.Scriptable
 			cam.CFrame = CFrame.lookAt(t.part.Position + Vector3.new(0, 5, 8), t.part.Position)
 
 			local found, started = {}, os.clock()
 			repeat
-				task.wait(0.1)
+				task.wait(0.05)
 				found = nearPrompts(t)
-			until #found > 0 or os.clock() - started > 0.8
+			until #found > 0 or os.clock() - started > 0.4
 
-			local longest = 0.5
+			local longest = 0
 			for _, p in ipairs(found) do
 				longest = math.max(longest, p.HoldDuration)
 				p.RequiresLineOfSight = false
 				p.KeyboardKeyCode = Enum.KeyCode.G
 			end
 			if found[1] then how = "G " .. found[1].ActionText end
-			task.wait(0.15)
 
 			local function gone()
 				if not t.part.Parent or not t.inst:IsDescendantOf(workspace) then return true end
@@ -3126,18 +3125,20 @@ do
 			end
 
 			local vim = game:GetService("VirtualInputManager")
-			for _ = 1, 3 do
+			for _ = 1, 2 do
 				for _, p in ipairs(found) do
-					if typeof(fireproximityprompt) == "function" then pcall(fireproximityprompt, p) end
 					pcall(function() p:InputHoldBegin() end)
+					if typeof(fireproximityprompt) == "function" then pcall(fireproximityprompt, p) end
 				end
 				pcall(function() vim:SendKeyEvent(true, Enum.KeyCode.G, false, game) end)
-				task.wait(longest + 0.2)
+
+				task.wait(math.min(longest, 1.5))
 				pcall(function() vim:SendKeyEvent(false, Enum.KeyCode.G, false, game) end)
 				for _, p in ipairs(found) do
 					pcall(function() p:InputHoldEnd() end)
 				end
-				task.wait(0.1)
+
+				task.wait(0.03)
 				if gone() then done = true break end
 			end
 		end)
