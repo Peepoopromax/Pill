@@ -2994,11 +2994,9 @@ do
 	end
 
 	local function holdStill()
+		-- release the character; never snap it back, so you can always walk while the script waits
 		local hrp = getHRP()
-		if hrp and H.lastCF then
-			hrp.Anchored = true
-			hrp.CFrame = H.lastCF
-		end
+		if hrp then hrp.Anchored = false end
 	end
 
 	local function bagCount(name)
@@ -3072,12 +3070,20 @@ do
 		return found
 	end
 
-	-- returns: harvested (true/false), how
+	-- prompts that are actually showing on screen right now (filled by the game's own events)
+	local activePrompts = {}
+	do
+		local PPS = game:GetService("ProximityPromptService")
+		track(PPS.PromptShown:Connect(function(p) activePrompts[p] = true end))
+		track(PPS.PromptHidden:Connect(function(p) activePrompts[p] = nil end))
+	end
+
+	-- presses G only: a fresh press and hold each cycle, until the bush is gone (no touch, no camera changes)
 	local function tryBreak(t)
 		local hrp = getHRP()
 		if not hrp then return false, "no character" end
 		local goal = CFrame.new(t.part.Position + Vector3.new(0, 3, 0))
-		local before = signature(t.inst) .. "|" .. t.part.Transparency
+		local before = signature(t.inst)
 
 		hrp.Anchored = false
 		local hold = game:GetService("RunService").Heartbeat:Connect(function()
@@ -3087,53 +3093,45 @@ do
 			end
 		end)
 
-		local cam = workspace.CurrentCamera
-		local oldType = cam.CameraType
-		local done, how = false, "0 prompts near bush"
-
+		local done, how = false, "no button showing"
 		local ok, err = pcall(function()
-			task.wait(0.15)
-			local found = nearPrompts(t)
-			if #found == 0 then
-				task.wait(0.25)
-				found = nearPrompts(t)
-			end
-			if #found == 0 then return end
-			how = found[1].ActionText
+			-- wait until the game actually shows the Harvest prompt for this bush
+			local shown, started = {}, os.clock()
+			repeat
+				task.wait(0.05)
+				shown = {}
+				for _, p in ipairs(nearPrompts(t)) do
+					if activePrompts[p] then table.insert(shown, p) end
+				end
+			until #shown > 0 or os.clock() - started > 1.0
+			if #shown == 0 then return end
 
 			local function gone()
 				if not t.inst:IsDescendantOf(workspace) or not t.part.Parent then return true end
-				for _, p in ipairs(found) do
+				for _, p in ipairs(shown) do
 					if not p:IsDescendantOf(workspace) or not p.Enabled then return true end
 				end
-				return signature(t.inst) .. "|" .. t.part.Transparency ~= before
+				return signature(t.inst) ~= before
 			end
 
-			cam.CameraType = Enum.CameraType.Scriptable
-			cam.CFrame = CFrame.lookAt(t.part.Position + Vector3.new(0, 5, 8), t.part.Position)
-			task.wait(0.05)
-
+			how = "G " .. shown[1].ActionText
 			local longest = 0
-			for _, p in ipairs(found) do
+			for _, p in ipairs(shown) do
 				longest = math.max(longest, p.HoldDuration)
-				if typeof(fireproximityprompt) == "function" then pcall(fireproximityprompt, p) end
+				pcall(function() p.RequiresLineOfSight = false end) -- leaves can hide the button otherwise
 			end
 
 			local vim = game:GetService("VirtualInputManager")
-			local mid = cam.ViewportSize / 2
-			pcall(function() vim:SendKeyEvent(true, Enum.KeyCode.G, false, game) end)
-			pcall(function() vim:SendTouchEvent(true, mid.X, mid.Y, 1, game) end)
-			local started = os.clock()
-			repeat
-				task.wait(0.05)
-				done = gone()
-			until done or os.clock() - started > longest + 0.8
-			pcall(function() vim:SendKeyEvent(false, Enum.KeyCode.G, false, game) end)
-			pcall(function() vim:SendTouchEvent(false, mid.X, mid.Y, 1, game) end)
+			for _ = 1, 4 do
+				pcall(function() vim:SendKeyEvent(true, Enum.KeyCode.G, false, game) end)
+				task.wait(longest + 0.15)
+				pcall(function() vim:SendKeyEvent(false, Enum.KeyCode.G, false, game) end)
+				task.wait(0.1)
+				if gone() then done = true break end
+			end
 		end)
 
 		hold:Disconnect()
-		cam.CameraType = oldType
 		if not ok then error(err) end
 		return done, how
 	end
