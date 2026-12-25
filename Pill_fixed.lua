@@ -3104,15 +3104,14 @@ do
 
 			local found, started = {}, os.clock()
 			repeat
-				task.wait(0.05)
+				task.wait(0.03)
 				found = nearPrompts(t)
-			until #found > 0 or os.clock() - started > 0.4
+			until #found > 0 or os.clock() - started > 0.2
 
-			local longest = 0
 			for _, p in ipairs(found) do
-				longest = math.max(longest, p.HoldDuration)
 				p.RequiresLineOfSight = false
 				p.KeyboardKeyCode = Enum.KeyCode.G
+				p.HoldDuration = 0
 			end
 			if found[1] then how = "G " .. found[1].ActionText end
 
@@ -3131,14 +3130,11 @@ do
 					if typeof(fireproximityprompt) == "function" then pcall(fireproximityprompt, p) end
 				end
 				pcall(function() vim:SendKeyEvent(true, Enum.KeyCode.G, false, game) end)
-
-				task.wait(math.min(longest, 1.5))
+				task.wait(0.05)
 				pcall(function() vim:SendKeyEvent(false, Enum.KeyCode.G, false, game) end)
 				for _, p in ipairs(found) do
 					pcall(function() p:InputHoldEnd() end)
 				end
-
-				task.wait(0.03)
 				if gone() then done = true break end
 			end
 		end)
@@ -3193,8 +3189,6 @@ do
 	local function harvestStep()
 		local hrp = getHRP()
 		if not hrp then return end
-		collectDrops()
-
 		local now = os.clock()
 		local best, bestD
 		for _, t in ipairs(H.targets) do
@@ -3206,6 +3200,7 @@ do
 			end
 		end
 		if not best then
+		collectDrops()
 			holdStill()
 			H.status = (#H.targets == 0) and "No bush matches your selection" or "Waiting for respawn"
 			return
