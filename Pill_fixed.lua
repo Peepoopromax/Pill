@@ -3093,45 +3093,57 @@ do
 			end
 		end)
 
-		local done, how = false, "no button showing"
+		local cam = workspace.CurrentCamera
+		local oldType = cam.CameraType
+		local done, how = false, "no prompt near bush"
+
 		local ok, err = pcall(function()
-			-- wait until the game actually shows the Harvest prompt for this bush
-			local shown, started = {}, os.clock()
+			-- the button only appears when the bush is on screen
+			cam.CameraType = Enum.CameraType.Scriptable
+			cam.CFrame = CFrame.lookAt(t.part.Position + Vector3.new(0, 5, 8), t.part.Position)
+
+			local found, started = {}, os.clock()
 			repeat
-				task.wait(0.05)
-				shown = {}
-				for _, p in ipairs(nearPrompts(t)) do
-					if activePrompts[p] then table.insert(shown, p) end
-				end
-			until #shown > 0 or os.clock() - started > 1.0
-			if #shown == 0 then return end
+				task.wait(0.1)
+				found = nearPrompts(t)
+			until #found > 0 or os.clock() - started > 0.8
+
+			local longest = 0.5
+			for _, p in ipairs(found) do
+				longest = math.max(longest, p.HoldDuration)
+				p.RequiresLineOfSight = false
+				p.KeyboardKeyCode = Enum.KeyCode.G
+			end
+			if found[1] then how = "G " .. found[1].ActionText end
+			task.wait(0.15)
 
 			local function gone()
-				if not t.inst:IsDescendantOf(workspace) or not t.part.Parent then return true end
-				for _, p in ipairs(shown) do
+				if not t.part.Parent or not t.inst:IsDescendantOf(workspace) then return true end
+				for _, p in ipairs(found) do
 					if not p:IsDescendantOf(workspace) or not p.Enabled then return true end
 				end
 				return signature(t.inst) ~= before
 			end
 
-			how = "G " .. shown[1].ActionText
-			local longest = 0
-			for _, p in ipairs(shown) do
-				longest = math.max(longest, p.HoldDuration)
-				pcall(function() p.RequiresLineOfSight = false end) -- leaves can hide the button otherwise
-			end
-
 			local vim = game:GetService("VirtualInputManager")
-			for _ = 1, 4 do
+			for _ = 1, 3 do
+				for _, p in ipairs(found) do
+					if typeof(fireproximityprompt) == "function" then pcall(fireproximityprompt, p) end
+					pcall(function() p:InputHoldBegin() end)
+				end
 				pcall(function() vim:SendKeyEvent(true, Enum.KeyCode.G, false, game) end)
-				task.wait(longest + 0.15)
+				task.wait(longest + 0.2)
 				pcall(function() vim:SendKeyEvent(false, Enum.KeyCode.G, false, game) end)
+				for _, p in ipairs(found) do
+					pcall(function() p:InputHoldEnd() end)
+				end
 				task.wait(0.1)
 				if gone() then done = true break end
 			end
 		end)
 
 		hold:Disconnect()
+		cam.CameraType = oldType
 		if not ok then error(err) end
 		return done, how
 	end
