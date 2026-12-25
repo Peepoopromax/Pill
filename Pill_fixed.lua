@@ -2899,10 +2899,10 @@ end
 -- check that it really changed, then walk onto the dropped items so they go into your bag.
 -- ================================================================
 do
-	local HARVEST_RETRY = 1.5      -- seconds before retrying a bush that did not react
+	local HARVEST_RETRY = 0.4      -- seconds before retrying a bush that did not react
 	local HARVEST_MAX_TRIES = 4    -- attempts before a stubborn bush is skipped
 	local HARVEST_SKIP = 45        -- seconds a stubborn bush stays skipped
-	local HARVEST_TICK = 0.15
+	local HARVEST_TICK = 0.05
 	local HARVEST_SCAN = 0.75
 	local PICKUP_RANGE = 120       -- studs; dropped items farther away are ignored
 
@@ -3048,13 +3048,37 @@ do
 		return best
 	end
 
-	local function tryBreak(t)
-		t.done = false
-		local hrp = getHRP()
-		if not hrp then return nil end
-		local goal = CFrame.new(t.part.Position + Vector3.new(0, 3, 0))
+	local knownPrompts = setmetatable({}, { __mode = "k" })
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("ProximityPrompt") then knownPrompts[d] = true end
+	end
+	track(workspace.DescendantAdded:Connect(function(d)
+		if d:IsA("ProximityPrompt") then knownPrompts[d] = true end
+	end))
 
-		-- stay at the bush WITHOUT anchoring (like Auto Rift), so the server sees you there
+	local function nearPrompts(t)
+		local found = {}
+		for p in pairs(knownPrompts) do
+			if p:IsDescendantOf(workspace) and p.Enabled and p.ActionText ~= "Sit" and p.ActionText ~= "Revive" then
+				local par, pos = p.Parent, nil
+				if par:IsA("BasePart") then pos = par.Position
+				elseif par:IsA("Attachment") then pos = par.WorldPosition
+				elseif par:IsA("Model") then pos = par:GetPivot().Position end
+				if pos and (pos - t.part.Position).Magnitude <= math.max(12, p.MaxActivationDistance) then
+					found[#found + 1] = p
+				end
+			end
+		end
+		return found
+	end
+
+	-- returns: harvested (true/false), how
+	local function tryBreak(t)
+		local hrp = getHRP()
+		if not hrp then return false, "no character" end
+		local goal = CFrame.new(t.part.Position + Vector3.new(0, 3, 0))
+		local before = signature(t.inst) .. "|" .. t.part.Transparency
+
 		hrp.Anchored = false
 		local hold = game:GetService("RunService").Heartbeat:Connect(function()
 			if hrp.Parent then
@@ -3065,57 +3089,53 @@ do
 
 		local cam = workspace.CurrentCamera
 		local oldType = cam.CameraType
-		local found, count, names = {}, 0, {}
-		local ok, err = pcall(function()
-			task.wait(0.5)
+		local done, how = false, "0 prompts near bush"
 
-			-- every prompt near the bush, searched by distance in the whole workspace (Auto Rift does this)
-			local holdFor, look = 1.0, t.part.Position
-			for _, p in ipairs(workspace:GetDescendants()) do
-				if p:IsA("ProximityPrompt") and p.Enabled and p.ActionText ~= "Sit" and p.ActionText ~= "Revive" then
-					local par, pos = p.Parent, nil
-					if par:IsA("BasePart") then pos = par.Position
-					elseif par:IsA("Attachment") then pos = par.WorldPosition
-					elseif par:IsA("Model") then pos = par:GetPivot().Position end
-					if pos and (pos - t.part.Position).Magnitude <= math.max(12, p.MaxActivationDistance) then
-						found[#found + 1] = p
-						count = count + 1
-						names[#names + 1] = p.ActionText
-						look = pos
-						holdFor = math.max(holdFor, p.HoldDuration + 0.4)
-					end
+		local ok, err = pcall(function()
+			task.wait(0.15)
+			local found = nearPrompts(t)
+			if #found == 0 then
+				task.wait(0.25)
+				found = nearPrompts(t)
+			end
+			if #found == 0 then return end
+			how = found[1].ActionText
+
+			local function gone()
+				if not t.inst:IsDescendantOf(workspace) or not t.part.Parent then return true end
+				for _, p in ipairs(found) do
+					if not p:IsDescendantOf(workspace) or not p.Enabled then return true end
 				end
+				return signature(t.inst) .. "|" .. t.part.Transparency ~= before
 			end
 
 			cam.CameraType = Enum.CameraType.Scriptable
-			cam.CFrame = CFrame.lookAt(look + Vector3.new(0, 5, 8), look)
-			task.wait(0.2)
+			cam.CFrame = CFrame.lookAt(t.part.Position + Vector3.new(0, 5, 8), t.part.Position)
+			task.wait(0.05)
 
-			if typeof(fireproximityprompt) == "function" then
-				for _, p in ipairs(found) do pcall(fireproximityprompt, p) end
+			local longest = 0
+			for _, p in ipairs(found) do
+				longest = math.max(longest, p.HoldDuration)
+				if typeof(fireproximityprompt) == "function" then pcall(fireproximityprompt, p) end
 			end
 
-			-- hold G (the key the game binds to its Harvest button) + touch screen center, same as Auto Rift
 			local vim = game:GetService("VirtualInputManager")
 			local mid = cam.ViewportSize / 2
 			pcall(function() vim:SendKeyEvent(true, Enum.KeyCode.G, false, game) end)
 			pcall(function() vim:SendTouchEvent(true, mid.X, mid.Y, 1, game) end)
-			task.wait(holdFor)
+			local started = os.clock()
+			repeat
+				task.wait(0.05)
+				done = gone()
+			until done or os.clock() - started > longest + 0.8
 			pcall(function() vim:SendKeyEvent(false, Enum.KeyCode.G, false, game) end)
 			pcall(function() vim:SendTouchEvent(false, mid.X, mid.Y, 1, game) end)
-			task.wait(0.3)
-
-			for _, p in ipairs(found) do
-				if not p:IsDescendantOf(workspace) or not p.Enabled then t.done = true end
-			end
 		end)
 
 		hold:Disconnect()
 		cam.CameraType = oldType
 		if not ok then error(err) end
-
-		if count == 0 then return "G + tap (0 prompts near bush)" end
-		return "G + tap (" .. count .. " prompt: " .. table.concat(names, ", ") .. ")"
+		return done, how
 	end
 
 	-- ===== picking up dropped materials (they only enter your bag when your character touches them) =====
@@ -3145,7 +3165,8 @@ do
 				local before = bagCount(name)
 				H.dropTries[part] = (H.dropTries[part] or 0) + 1
 				standAt(part.Position)
-				task.wait(0.5)
+				local s = os.clock()
+				repeat task.wait(0.05) until bagCount(name) > before or not part.CanQuery or os.clock() - s > 0.35
 				local gain = bagCount(name) - before
 				if gain > 0 then
 					H.collected = H.collected + gain
@@ -3161,11 +3182,8 @@ do
 	local function harvestStep()
 		local hrp = getHRP()
 		if not hrp then return end
+		collectDrops()
 
-		-- 1) pick up anything already on the ground (this is what fills your bag)
-		if collectDrops() > 0 then return end
-
-		-- 2) nearest bush that is ready
 		local now = os.clock()
 		local best, bestD
 		for _, t in ipairs(H.targets) do
@@ -3176,44 +3194,36 @@ do
 				if not bestD or d < bestD then best, bestD = t, d end
 			end
 		end
-
 		if not best then
 			holdStill()
-			H.status = (#H.targets == 0) and "No bush matches your selection (press Refresh)" or "Waiting for bushes to respawn"
+			H.status = (#H.targets == 0) and "No bush matches your selection" or "Waiting for respawn"
 			return
 		end
 
 		local st = H.state[best.inst] or { tries = 0, nextAt = 0, skipUntil = 0 }
 		H.state[best.inst] = st
-		local sig = signature(best.inst)
 		local bagBefore = bagCount(best.name)
-
-		local how = tryBreak(best)
-		task.wait(0.8)
+		local done, how = tryBreak(best)
 
 		local h2 = getHRP()
 		if h2 then H.lastCF = h2.CFrame end
-
 		local gain = bagCount(best.name) - bagBefore
 		if gain > 0 then H.collected = H.collected + gain end
-		local changed = (not best.inst:IsDescendantOf(game)) or signature(best.inst) ~= sig
 
-		if not how then
-			st.skipUntil = os.clock() + HARVEST_SKIP
-			H.status = "No Harvest button appeared at " .. best.name .. " (skipped)"
-		elseif changed or gain > 0 or best.done then
-			H.state[best.inst] = nil
+		if done or gain > 0 then
+			st.tries = 0
+			st.skipUntil = os.clock() + 30
 			H.broken = H.broken + 1
-			H.status = "Broke " .. best.name .. " via " .. how
+			H.status = "Harvested " .. best.name .. " (" .. how .. ")"
 		else
 			st.tries = st.tries + 1
-			if st.tries >= HARVEST_MAX_TRIES then
+			if st.tries >= 2 then
 				st.tries = 0
 				st.skipUntil = os.clock() + HARVEST_SKIP
-				H.status = best.name .. " did not react to " .. how .. ", skipped for " .. HARVEST_SKIP .. "s"
+				H.status = "Skipped " .. best.name .. " (" .. how .. ")"
 			else
 				st.nextAt = os.clock() + HARVEST_RETRY
-				H.status = best.name .. " no change yet (" .. how .. "), try " .. st.tries .. "/" .. HARVEST_MAX_TRIES
+				H.status = "Retrying " .. best.name .. " (" .. how .. ")"
 			end
 		end
 	end
