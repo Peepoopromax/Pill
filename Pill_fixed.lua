@@ -3017,64 +3017,79 @@ do
 
 	-- ===== breaking / interacting with one bush =====
 	-- ===== mobile tap on a bush (same VirtualInputManager touch call that Auto Rift uses) =====
-	local function tapPart(part)
-		local cam = workspace.CurrentCamera
-		local hrp = getHRP()
-		if not (cam and hrp and part.Parent) then return false end
+	-- ===== the game's Harvest button is a custom ProximityPrompt; tapping it calls prompt:InputHoldBegin() =====
+	local shownPrompts = {}
+	do
+		local PPS = game:GetService("ProximityPromptService")
+		track(PPS.PromptShown:Connect(function(p) shownPrompts[p] = true end))
+		track(PPS.PromptHidden:Connect(function(p) shownPrompts[p] = nil end))
+	end
 
-		-- aim the camera at the bush so it is on screen (camera type is restored right after)
-		local oldType = cam.CameraType
-		cam.CameraType = Enum.CameraType.Scriptable
-		cam.CFrame = CFrame.lookAt(hrp.Position + Vector3.new(0, 6, 10), part.Position)
-		task.wait(0.05)
+	local function promptPos(p)
+		local parent = p.Parent
+		if not parent then return nil end
+		if parent:IsA("Attachment") then return parent.WorldPosition end
+		if parent:IsA("BasePart") then return parent.Position end
+		if parent:IsA("Model") then return parent:GetPivot().Position end
+		return nil
+	end
 
-		local screen, onScreen = cam:WorldToViewportPoint(part.Position)
-		local ok = false
-		if onScreen and screen.Z > 0 then
-			local vim = game:GetService("VirtualInputManager")
-			ok = pcall(function()
-				vim:SendTouchEvent(true, screen.X, screen.Y, 1, game)
-				task.wait(0.12)
-				vim:SendTouchEvent(false, screen.X, screen.Y, 1, game)
-			end)
+	-- the button currently on screen that belongs to this bush (inside it, or right next to it)
+	local function findPrompt(t)
+		local best, bestD = nil, 12
+		for p in pairs(shownPrompts) do
+			if p.Parent and p.Enabled and p.ActionText ~= "Sit" and p.ActionText ~= "Revive" then
+				if p:IsDescendantOf(t.inst) then return p end
+				local pos = promptPos(p)
+				local d = pos and (pos - t.part.Position).Magnitude
+				if d and d < bestD then best, bestD = p, d end
+			end
 		end
-
-		cam.CameraType = oldType or Enum.CameraType.Custom
-		return ok
+		return best
 	end
 
 	local function tryBreak(t)
-		local item = t.inst
-		local hrp = standAt(t.part.Position)
+		t.done = false
+		local hrp = getHRP()
 		if not hrp then return nil end
-		task.wait(0.1)
+		hrp.Anchored = true
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.CFrame = CFrame.new(t.part.Position + Vector3.new(0, 3, 0))
 
-		local used = {}
-
-		-- real prompt or click detector, if the bush has one
-		local prompt = item:FindFirstChildWhichIsA("ProximityPrompt", true)
-		if prompt and typeof(fireproximityprompt) == "function" then
-			pcall(fireproximityprompt, prompt)
-			table.insert(used, "prompt")
-		end
-		local click = item:FindFirstChildWhichIsA("ClickDetector", true)
-		if click and typeof(fireclickdetector) == "function" then
-			pcall(fireclickdetector, click)
-			table.insert(used, "click")
+		for _, d in ipairs(t.inst:GetDescendants()) do
+			if d:IsA("ProximityPrompt") then d.RequiresLineOfSight = false end
 		end
 
-		-- mobile: tap the bush on screen, repeat until it is gone (never swings a weapon)
-		local tapped = false
-		for _ = 1, 6 do
-			if not t.part.Parent or not item:IsDescendantOf(workspace) then break end
-			if tapPart(t.part) then tapped = true end
-			standAt(t.part.Position)
-			task.wait(0.35)
-		end
-		if tapped then table.insert(used, "tap") end
+		-- look at the bush so the button can appear (camera type is restored below)
+		local cam = workspace.CurrentCamera
+		local oldType = cam.CameraType
+		cam.CameraType = Enum.CameraType.Scriptable
+		cam.CFrame = CFrame.lookAt(t.part.Position + Vector3.new(0, 6, 9), t.part.Position)
 
-		if #used == 0 then return nil end
-		return table.concat(used, "+")
+		local prompt, started = nil, os.clock()
+		repeat
+			task.wait(0.1)
+			prompt = findPrompt(t)
+		until prompt or os.clock() - started > 1.5
+		prompt = prompt or t.inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+
+		local how = nil
+		if prompt then
+			local action = prompt.ActionText
+			local ok = pcall(function()
+				prompt:InputHoldBegin()          -- same call the on-screen button makes
+				task.wait(prompt.HoldDuration + 0.25)
+				prompt:InputHoldEnd()
+			end)
+			if ok then
+				how = "button '" .. action .. "'"
+				task.wait(0.3)
+				t.done = not (prompt.Parent and prompt.Enabled and shownPrompts[prompt])
+			end
+		end
+
+		cam.CameraType = oldType
+		return how
 	end
 
 	-- ===== picking up dropped materials (they only enter your bag when your character touches them) =====
@@ -3159,8 +3174,8 @@ do
 
 		if not how then
 			st.skipUntil = os.clock() + HARVEST_SKIP
-			H.status = "No prompt, click, touch or tool for " .. best.name .. " (skipped)"
-		elseif changed or gain > 0 then
+			H.status = "No Harvest button appeared at " .. best.name .. " (skipped)"
+		elseif changed or gain > 0 or best.done then
 			H.state[best.inst] = nil
 			H.broken = H.broken + 1
 			H.status = "Broke " .. best.name .. " via " .. how
