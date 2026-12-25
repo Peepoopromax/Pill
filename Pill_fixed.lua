@@ -3200,7 +3200,7 @@ do
 			end
 		end
 		if not best then
-		collectDrops()
+			collectDrops()
 			holdStill()
 			H.status = (#H.targets == 0) and "No bush matches your selection" or "Waiting for respawn"
 			return
