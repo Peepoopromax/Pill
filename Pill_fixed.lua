@@ -2986,7 +2986,7 @@ do
 	local function standAt(pos)
 		local hrp = getHRP()
 		if not hrp then return nil end
-		hrp.Anchored = true
+		hrp.Anchored = false
 		hrp.AssemblyLinearVelocity = Vector3.zero
 		hrp.AssemblyAngularVelocity = Vector3.zero
 		hrp.CFrame = CFrame.lookAt(pos, pos + Vector3.new(0, 0, -1))
@@ -3052,44 +3052,70 @@ do
 		t.done = false
 		local hrp = getHRP()
 		if not hrp then return nil end
-		hrp.Anchored = true
-		hrp.AssemblyLinearVelocity = Vector3.zero
-		hrp.CFrame = CFrame.new(t.part.Position + Vector3.new(0, 3, 0))
+		local goal = CFrame.new(t.part.Position + Vector3.new(0, 3, 0))
 
-		for _, d in ipairs(t.inst:GetDescendants()) do
-			if d:IsA("ProximityPrompt") then d.RequiresLineOfSight = false end
-		end
+		-- stay at the bush WITHOUT anchoring (like Auto Rift), so the server sees you there
+		hrp.Anchored = false
+		local hold = game:GetService("RunService").Heartbeat:Connect(function()
+			if hrp.Parent then
+				hrp.CFrame = goal
+				hrp.AssemblyLinearVelocity = Vector3.zero
+			end
+		end)
 
-		-- look at the bush so the button can appear (camera type is restored below)
 		local cam = workspace.CurrentCamera
 		local oldType = cam.CameraType
-		cam.CameraType = Enum.CameraType.Scriptable
-		cam.CFrame = CFrame.lookAt(t.part.Position + Vector3.new(0, 6, 9), t.part.Position)
+		local found, count, names = {}, 0, {}
+		local ok, err = pcall(function()
+			task.wait(0.5)
 
-		local prompt, started = nil, os.clock()
-		repeat
-			task.wait(0.1)
-			prompt = findPrompt(t)
-		until prompt or os.clock() - started > 1.5
-		prompt = prompt or t.inst:FindFirstChildWhichIsA("ProximityPrompt", true)
-
-		local how = nil
-		if prompt then
-			local action = prompt.ActionText
-			local ok = pcall(function()
-				prompt:InputHoldBegin()          -- same call the on-screen button makes
-				task.wait(prompt.HoldDuration + 0.25)
-				prompt:InputHoldEnd()
-			end)
-			if ok then
-				how = "button '" .. action .. "'"
-				task.wait(0.3)
-				t.done = not (prompt.Parent and prompt.Enabled and shownPrompts[prompt])
+			-- every prompt near the bush, searched by distance in the whole workspace (Auto Rift does this)
+			local holdFor, look = 1.0, t.part.Position
+			for _, p in ipairs(workspace:GetDescendants()) do
+				if p:IsA("ProximityPrompt") and p.Enabled and p.ActionText ~= "Sit" and p.ActionText ~= "Revive" then
+					local par, pos = p.Parent, nil
+					if par:IsA("BasePart") then pos = par.Position
+					elseif par:IsA("Attachment") then pos = par.WorldPosition
+					elseif par:IsA("Model") then pos = par:GetPivot().Position end
+					if pos and (pos - t.part.Position).Magnitude <= math.max(12, p.MaxActivationDistance) then
+						found[#found + 1] = p
+						count = count + 1
+						names[#names + 1] = p.ActionText
+						look = pos
+						holdFor = math.max(holdFor, p.HoldDuration + 0.4)
+					end
+				end
 			end
-		end
 
+			cam.CameraType = Enum.CameraType.Scriptable
+			cam.CFrame = CFrame.lookAt(look + Vector3.new(0, 5, 8), look)
+			task.wait(0.2)
+
+			if typeof(fireproximityprompt) == "function" then
+				for _, p in ipairs(found) do pcall(fireproximityprompt, p) end
+			end
+
+			-- hold G (the key the game binds to its Harvest button) + touch screen center, same as Auto Rift
+			local vim = game:GetService("VirtualInputManager")
+			local mid = cam.ViewportSize / 2
+			pcall(function() vim:SendKeyEvent(true, Enum.KeyCode.G, false, game) end)
+			pcall(function() vim:SendTouchEvent(true, mid.X, mid.Y, 1, game) end)
+			task.wait(holdFor)
+			pcall(function() vim:SendKeyEvent(false, Enum.KeyCode.G, false, game) end)
+			pcall(function() vim:SendTouchEvent(false, mid.X, mid.Y, 1, game) end)
+			task.wait(0.3)
+
+			for _, p in ipairs(found) do
+				if not p:IsDescendantOf(workspace) or not p.Enabled then t.done = true end
+			end
+		end)
+
+		hold:Disconnect()
 		cam.CameraType = oldType
-		return how
+		if not ok then error(err) end
+
+		if count == 0 then return "G + tap (0 prompts near bush)" end
+		return "G + tap (" .. count .. " prompt: " .. table.concat(names, ", ") .. ")"
 	end
 
 	-- ===== picking up dropped materials (they only enter your bag when your character touches them) =====
