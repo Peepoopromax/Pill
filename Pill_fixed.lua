@@ -3725,6 +3725,7 @@ local function stopAutoParry()
 end
 
 local function swingPickaxe()
+	if State.pebbleFighting then return end
         local char = LocalPlayer.Character
         if not char then return end
         local pickaxe = char:FindFirstChild(State.equippedPickaxe and State.equippedPickaxe.Name or "")
@@ -4668,6 +4669,123 @@ local function stopAutoFarm()
 end
 
 -- MINING CYCLE
+-- ================================================================
+-- // PEBBLE GUARD (Auto Mine): kill pebble mobs that spawn, then keep mining
+-- ================================================================
+;(function()
+	local RANGE, TIMEOUT = 80, 30 -- studs from the mined ore, max seconds per fight
+	local useWeapon, useBow = false, false
+	local WeaponBtn = actionButton(mineCard, 4, "Kill Pebbles (Weapon): OFF")
+	local WeaponBox = textInput(mineCard, 5, "Weapon name (empty = first sword)", "")
+	local BowBtn = actionButton(mineCard, 6, "Kill Pebbles (Bow): OFF")
+	local BowBox = textInput(mineCard, 7, "Bow name", State.bowName or "")
+	local Info = statusLabel(mineCard, 8, "Pebble guard: OFF")
+
+	local function paint()
+		WeaponBtn.Text = "Kill Pebbles (Weapon): " .. (useWeapon and "ON" or "OFF")
+		WeaponBtn.BackgroundColor3 = useWeapon and Theme.Accent or Theme.Elevated
+		WeaponBtn.TextColor3 = useWeapon and Theme.AccentText or Theme.Text
+		BowBtn.Text = "Kill Pebbles (Bow): " .. (useBow and "ON" or "OFF")
+		BowBtn.BackgroundColor3 = useBow and Theme.Accent or Theme.Elevated
+		BowBtn.TextColor3 = useBow and Theme.AccentText or Theme.Text
+		Info.Text = "Pebble guard: " .. ((useWeapon or useBow) and "ready" or "OFF")
+	end
+	WeaponBtn.MouseButton1Click:Connect(function() useWeapon = not useWeapon useBow = false paint() end)
+	BowBtn.MouseButton1Click:Connect(function() useBow = not useBow useWeapon = false paint() end)
+
+	local function nearestPebble(center)
+		local folder = workspace:FindFirstChild("Mobs")
+		if not folder then return nil end
+		local best, bestD = nil, RANGE
+		forEachMob(folder, function(mob, hum)
+			local root = mob:FindFirstChild("HumanoidRootPart")
+			if root and hum.Health > 0 and string.find(string.lower(mob.Name), "pebble") then
+				local d = (root.Position - center).Magnitude
+				if d <= bestD then best, bestD = mob, d end
+			end
+		end)
+		return best
+	end
+
+	local function findTool(name, toolType)
+		for _, holder in ipairs({ LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack") }) do
+			for _, tool in ipairs(holder:GetChildren()) do
+				if tool:IsA("Tool") then
+					if name ~= "" then
+						if string.lower(tool.Name) == string.lower(name) then return tool end
+					elseif tool:GetAttribute("Type") == toolType then
+						return tool
+					end
+				end
+			end
+		end
+		return nil
+	end
+
+	local function fight(mob)
+		local bowMode = useBow
+		local tool = findTool(bowMode and BowBox.Text or WeaponBox.Text, bowMode and "Bow" or "Sword")
+		if not tool then
+			Info.Text = "Pebble guard: " .. (bowMode and "bow" or "weapon") .. " not found"
+			return false
+		end
+		local hum = mob:FindFirstChildOfClass("Humanoid")
+		local started, lastShot = os.clock(), 0
+		while State.autoFarming and (useWeapon or useBow) and mob.Parent and hum and hum.Health > 0
+			and os.clock() - started < TIMEOUT do
+			local char = LocalPlayer.Character
+			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+			local root = mob:FindFirstChild("HumanoidRootPart")
+			if not (hrp and root) then break end
+			if tool.Parent ~= char then equipWeapon(tool) task.wait(0.3) end
+			Info.Text = "Pebble guard: killing " .. mob.Name
+			if bowMode then
+				hrp.CFrame = CFrame.lookAt(root.Position + Vector3.new(0, 15, 0.1), root.Position)
+				hrp.AssemblyLinearVelocity = Vector3.zero
+				local shoot = tool:FindFirstChild("Shoot")
+				if shoot and os.clock() - lastShot >= (State.bowShootRate or 1) then
+					lastShot = os.clock()
+					task.spawn(function() pcall(function() shoot:InvokeServer(root.Position, "Arrow", true, 1) end) end)
+				end
+				task.wait(0.05)
+			else
+				flyToMob(mob)
+				hrp.AssemblyLinearVelocity = Vector3.zero
+				local slash = tool:FindFirstChild("Slash")
+				if slash and slash:IsA("RemoteEvent") then
+					pcall(function() slash:FireServer(1) end)
+				else
+					pcall(function() tool:Activate() end)
+				end
+				task.wait(0.3)
+			end
+		end
+		return not (mob.Parent and hum and hum.Health > 0)
+	end
+
+	-- called by Auto Mine each time an ore is mined
+	State.pebbleGuard = function(center)
+		if not (useWeapon or useBow) then return end
+		local skip = os.clock() + 1 -- give the pebble a moment to spawn
+		local mob = nearestPebble(center)
+		while not mob and os.clock() < skip do task.wait(0.1) mob = nearestPebble(center) end
+		if not mob then return end
+		State.pebbleFighting = true
+		State.currentPart = nil
+		local ok, err = pcall(function()
+			while mob and State.autoFarming do
+				if not fight(mob) then break end
+				task.wait(0.2)
+				mob = nearestPebble(center)
+			end
+		end)
+		if not ok then warn("[PebbleGuard] " .. tostring(err)) end
+		State.pebbleFighting = false
+		local pickaxe = findPickaxe()
+		if pickaxe and State.autoFarming then equipPickaxe(pickaxe) task.wait(0.4) end
+	end
+end)()
+
 local startMiningPartFunc
 local advanceToNextOreFunc
 local moveToCurrentOreFunc
@@ -4688,6 +4806,8 @@ startMiningPartFunc = function(part)
                                 State.oreWatchConnection = nil
                         end
                         task.wait(0.2)
+                        if State.pebbleGuard then State.pebbleGuard(part.Position) end
+                        if not State.autoFarming then return end
                         -- mined part is already gone from the live list, so the next one is always parts[1]
                         local oreName = State.currentOreQueue[State.currentOreQueueIndex]
                         local nextPart = getAllPartsOfOre(oreName)[1]
