@@ -1864,7 +1864,73 @@ end
 local FightPage = newPage("Fight")
 do
 local bowCard = card(FightPage, 1, "Auto Bow")
-UI.BowNameBox = textInput(bowCard, 1, "Bow name", "")
+UI.BowPickBtn = actionButton(bowCard, 1, "Bow: Auto detect")
+
+-- ===== shared bow helpers (Auto Bow, mob farm, pebble guard) =====
+State.listBows = function()
+	local out = {}
+	local holders = { LocalPlayer.Character }
+	table.insert(holders, LocalPlayer:FindFirstChild("Backpack"))
+	for _, holder in pairs(holders) do
+		for _, t in ipairs(holder:GetChildren()) do
+			if t:IsA("Tool") and t:GetAttribute("Type") == "Bow" and t:FindFirstChild("Shoot") then
+				table.insert(out, t)
+			end
+		end
+	end
+	return out
+end
+-- picked bow first, else the held bow, else the first one; equips it only if allowed
+State.getBow = function(allowEquip)
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum then return nil end
+	local bows = State.listBows()
+	local bow = bows[1]
+	for _, t in ipairs(bows) do
+		if t.Name == State.bowPick then bow = t break end
+	end
+	if bow and bow.Parent ~= char then
+		if not allowEquip then return nil end
+		hum:EquipTool(bow)
+		task.wait(0.2)
+	end
+	if bow and bow.Parent == char then return bow end
+	return nil
+end
+State.currentArrow = function()
+	local ok, data = pcall(function() return require(game:GetService("ReplicatedStorage").ClientGameData) end)
+	return (ok and type(data) == "table" and data.Arrow) or "Arrow"
+end
+-- same sequence as the game: start the draw, wait for the charge, release
+State.shootBow = function(bow, targetRoot)
+	if State.bowDrawing then return end
+	State.bowDrawing = true
+	task.spawn(function()
+		local ok, err = pcall(function()
+			local shoot, char = bow.Shoot, bow.Parent
+			local arrow = State.currentArrow()
+			if not shoot:InvokeServer(targetRoot.Position, arrow, nil, nil) then return end
+			local charge = (char:GetAttribute("BowChargeT") or bow:GetAttribute("Startup") or 0.6)
+				+ (char:GetAttribute("BowCharge") or 0)
+			task.wait(charge + 0.05)
+			for i = 1, 5 do
+				if bow.Parent ~= char or not targetRoot.Parent then break end
+				if shoot:InvokeServer(targetRoot.Position, arrow, true, 1) then break end
+				task.wait(i * 0.1)
+			end
+		end)
+		if not ok then warn("[AutoBow] " .. tostring(err)) end
+		State.bowDrawing = false
+	end)
+end
+UI.BowPickBtn.MouseButton1Click:Connect(function()
+	local names = {}
+	for _, t in ipairs(State.listBows()) do table.insert(names, t.Name) end
+	local i = table.find(names, State.bowPick) or 0
+	State.bowPick = names[i + 1] -- past the last one goes back to auto
+	UI.BowPickBtn.Text = "Bow: " .. (State.bowPick or "Auto detect")
+end)
 UI.BowRateDownBtn, UI.BowRateUpBtn, UI.BowRateLabel = stepper(bowCard, 2, "Bow Shoot Rate: " .. string.format("%.2f", State.bowShootRate) .. "s", 0.05, 2.0)
 UI.AutoBowBtn = actionButton(bowCard, 3, "Start Auto Bow", "primary")
 local BowAutoEquipBtn = actionButton(bowCard, 4, "Auto-Equip: OFF (manual hold only)")
@@ -3977,55 +4043,10 @@ local function attackMob()
 
         -- If Auto Bow is ON, ONLY use bow — never switch to melee weapons
         if State.autoBow then
-                -- Find equipped bow (has "Shoot" remote)
-                local bowWeapon = nil
-                for _, tool in ipairs(char:GetChildren()) do
-                        if tool:IsA("Tool") and tool:FindFirstChild("Shoot") then
-                                bowWeapon = tool
-                                break
-                        end
-                end
-                -- If no bow equipped, try to equip the bow by name from backpack
-                if not bowWeapon then
-                        local backpack = LocalPlayer:FindFirstChild("Backpack")
-                        if backpack and State.bowName and State.bowName ~= "" then
-                                local bowTool = backpack:FindFirstChild(State.bowName)
-                                if not bowTool then
-                                        -- case-insensitive search
-                                        for _, tool in ipairs(backpack:GetChildren()) do
-                                                if tool:IsA("Tool") and tool.Name:lower() == State.bowName:lower() and tool:FindFirstChild("Shoot") then
-                                                        bowTool = tool
-                                                        break
-                                                end
-                                        end
-                                end
-                                if bowTool then
-                                        local hum = char:FindFirstChildOfClass("Humanoid")
-                                        if hum then
-                                                pcall(function() hum:EquipTool(bowTool) end)
-                                                task.wait(0.1)
-                                                for _, tool in ipairs(char:GetChildren()) do
-                                                        if tool:IsA("Tool") and tool:FindFirstChild("Shoot") then
-                                                                bowWeapon = tool
-                                                                break
-                                                        end
-                                                end
-                                        end
-                                end
-                        end
-                end
-                -- Fire bow at current mob
-                if bowWeapon then
-                        local shootRemote = bowWeapon:FindFirstChild("Shoot")
-                        if not shootRemote then return end
-                        local targetMob = State.currentMob
-                        if not targetMob then return end
-                        local mobHrp = targetMob:FindFirstChild("HumanoidRootPart")
-                        if not mobHrp then return end
-                        pcall(function()
-                                shootRemote:InvokeServer(mobHrp.Position, "Arrow", true, 1)
-                        end)
-                end
+                local bowWeapon = State.getBow(true)
+                local targetMob = State.currentMob
+                local mobHrp = targetMob and targetMob:FindFirstChild("HumanoidRootPart")
+                if bowWeapon and mobHrp then State.shootBow(bowWeapon, mobHrp) end
                 return  -- NEVER fall through to melee when Auto Bow is ON
         end
 
@@ -4071,9 +4092,7 @@ local function attackMob()
                 if not targetMob then return end
                 local mobHrp = targetMob:FindFirstChild("HumanoidRootPart")
                 if not mobHrp then return end
-                pcall(function()
-                        shootRemote:InvokeServer(mobHrp.Position, "Arrow", true, 1)
-                end)
+                State.shootBow(bowWeapon, mobHrp)
                 return
         end
 
@@ -4678,7 +4697,6 @@ end
 	local WeaponBtn = actionButton(mineCard, 4, "Kill Pebbles (Weapon): OFF")
 	local WeaponBox = textInput(mineCard, 5, "Weapon name (empty = first sword)", "")
 	local BowBtn = actionButton(mineCard, 6, "Kill Pebbles (Bow): OFF")
-	local BowBox = textInput(mineCard, 7, "Bow name", State.bowName or "")
 	local Info = statusLabel(mineCard, 8, "Pebble guard: OFF")
 
 	local function paint()
@@ -4724,7 +4742,8 @@ end
 
 	local function fight(mob)
 		local bowMode = useBow
-		local tool = findTool(bowMode and BowBox.Text or WeaponBox.Text, bowMode and "Bow" or "Sword")
+		local tool
+		if bowMode then tool = State.getBow(true) else tool = findTool(WeaponBox.Text, "Sword") end
 		if not tool then
 			Info.Text = "Pebble guard: " .. (bowMode and "bow" or "weapon") .. " not found"
 			return false
@@ -4742,10 +4761,9 @@ end
 			if bowMode then
 				hrp.CFrame = CFrame.lookAt(root.Position + Vector3.new(0, 15, 0.1), root.Position)
 				hrp.AssemblyLinearVelocity = Vector3.zero
-				local shoot = tool:FindFirstChild("Shoot")
-				if shoot and os.clock() - lastShot >= (State.bowShootRate or 1) then
+				if os.clock() - lastShot >= (State.bowShootRate or 1) and not State.bowDrawing then
 					lastShot = os.clock()
-					task.spawn(function() pcall(function() shoot:InvokeServer(root.Position, "Arrow", true, 1) end) end)
+					State.shootBow(tool, root)
 				end
 				task.wait(0.05)
 			else
@@ -5539,48 +5557,15 @@ local function findNearestSelectedMobForBow(maxDist)
         return nearestMob
 end
 
--- Find the Shoot remote on the player's currently equipped bow (by name)
-local function findBowShootRemote(bowName)
-        if not bowName or bowName == "" then return nil end
-        local char = LocalPlayer.Character
-        if not char then return nil end
-        -- Check if bow is equipped (in character)
-        local bow = char:FindFirstChild(bowName)
-        if bow and bow:FindFirstChild("Shoot") then
-                return bow.Shoot
-        end
-        if not State.bowAutoEquip then return nil end -- toggle off: require manual equip/hold
-        -- Check backpack (need to equip it first)
-        local backpack = LocalPlayer:FindFirstChild("Backpack")
-        if backpack then
-                local bowTool = backpack:FindFirstChild(bowName)
-                if bowTool and bowTool:IsA("Tool") then
-                        local hum = char:FindFirstChildOfClass("Humanoid")
-                        if hum then
-                                hum:EquipTool(bowTool)
-                                task.wait(0.1)
-                                -- Re-check character after equip
-                                bow = char:FindFirstChild(bowName)
-                                if bow and bow:FindFirstChild("Shoot") then
-                                        return bow.Shoot
-                                end
-                        end
-                end
-        end
-        return nil
-end
-
 local function startAutoBow()
         if State.autoBow then return end
-        local bowName = UI.BowNameBox.Text
-        if not bowName or bowName == "" then
+        if #State.listBows() == 0 then
                 if UI.BowStatus then
-                        UI.BowStatus.Text = "Type a bow name first!"
+                        UI.BowStatus.Text = "No bow found in your hand or backpack"
                         UI.BowStatus.TextColor3 = Color3.fromRGB(255, 120, 120)
                 end
                 return
         end
-        State.bowName = bowName
         State.autoBow = true
         UI.AutoBowBtn.Text = "[ ]  Stop Auto Bow"
         UI.AutoBowBtn.BackgroundColor3 = Color3.fromRGB(180, 60, 80)
@@ -5589,7 +5574,6 @@ local function startAutoBow()
                 UI.BowStatus.Text = "Auto Bow ON - aiming at selected mobs..."
                 UI.BowStatus.TextColor3 = Color3.fromRGB(100, 220, 255)
         end
-        print("[AutoBow] Started with bow: " .. bowName .. " | rate: " .. tostring(State.bowShootRate) .. "s")
 
         State.bowThread = task.spawn(function()
                 local lastShot = 0
@@ -5603,23 +5587,16 @@ local function startAutoBow()
                                         local mobHrp = targetMob:FindFirstChild("HumanoidRootPart")
                                         if mobHrp then
                                                 -- Find the bow's Shoot remote
-                                                local shootRemote = findBowShootRemote(State.bowName)
-                                                if shootRemote then
-                                                        pcall(function()
-                                                                shootRemote:InvokeServer(
-                                                                        mobHrp.Position,
-                                                                        "Arrow",
-                                                                        true,
-                                                                        1
-                                                                )
-                                                        end)
+                                                local bow = State.getBow(State.bowAutoEquip)
+                                                if bow then
+                                                        State.shootBow(bow, mobHrp)
                                                         if UI.BowStatus then
-                                                                UI.BowStatus.Text = "Shooting " .. targetMob.Name .. "..."
+                                                                UI.BowStatus.Text = "Shooting " .. targetMob.Name .. " | " .. bow.Name .. " | " .. State.currentArrow()
                                                                 UI.BowStatus.TextColor3 = Color3.fromRGB(100, 220, 130)
                                                         end
                                                 else
                                                         if UI.BowStatus then
-                                                                UI.BowStatus.Text = "Bow '" .. State.bowName .. "' not equipped/found"
+                                                                UI.BowStatus.Text = "No bow held (turn Auto-Equip ON)"
                                                                 UI.BowStatus.TextColor3 = Color3.fromRGB(255, 200, 80)
                                                         end
                                                 end
@@ -6926,11 +6903,7 @@ local function riftsBowAttack(targetMob)
         if not bow then return end
         local mobHrp = targetMob:FindFirstChild("HumanoidRootPart")
         if not mobHrp then return end
-        local shootRemote = bow:FindFirstChild("Shoot")
-        if not shootRemote then return end
-        pcall(function()
-                shootRemote:InvokeServer(mobHrp.Position, "Arrow", true, 1)
-        end)
+        if bow:FindFirstChild("Shoot") then State.shootBow(bow, mobHrp) end
 end
 
 -- Attack with melee (same as mob farm: fire Slash:FireServer with attack type)
@@ -7578,7 +7551,7 @@ if nestHolder then
                                                                 if weapon:FindFirstChild("Shoot") and mobHrp then
                                                                         if now - lastAttack >= 0.1 then
                                                                                 lastAttack = now
-                                                                                pcall(function() weapon.Shoot:InvokeServer(mobHrp.Position, "Arrow", true, 1) end)
+                                                                                State.shootBow(weapon, mobHrp)
                                                                         end
                                                                 elseif weapon:FindFirstChild("Slash") then
                                                                         if now - lastAttack >= MOB_ATTACK_INTERVAL then
